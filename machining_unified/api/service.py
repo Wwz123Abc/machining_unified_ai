@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -44,8 +45,9 @@ from PIL import Image
 from pydantic import BaseModel
 
 from machining_unified.cad.retrieval import load_cad_catalog
+from machining_unified.cad.visual import _mesh_triangles
 from machining_unified.config.logging_setup import configure_logging
-from machining_unified.config.paths import API_JOB_STORE_DIR, WEB_DIST_DIR
+from machining_unified.config.paths import API_JOB_STORE_DIR, PROJECT_ROOT, WEB_DIST_DIR
 from machining_unified.dto import GeometryHit, HybridHit, SemanticHit, VisualHit
 from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready
 from machining_unified.observability import health
@@ -307,6 +309,62 @@ def bom_validate(request: BomValidateRequest) -> dict[str, Any]:
     if not request.part_ids:
         raise HTTPException(status_code=400, detail="part_ids 不能为空")
     return validate_bom(request.part_ids)
+
+
+# ---- 网格导出（W4，见 WEB_FRONTEND_MIGRATION.md）----
+# 复用 cad/visual._mesh_triangles，不是 cad/viewer.step_mesh_payload：后者在
+# 模块顶部以 st.components.v2.component(...) 注册 Streamlit 自定义组件，
+# import 它会把这个纯 API 进程绑死在 Streamlit 运行时上；_mesh_triangles
+# 是纯 numpy/OCP，且已经有磁盘缓存（VISUAL_CACHE_DIR，键=文件内容 MD5），
+# 满足"不重新网格化"这条验收要求，不需要重新实现一遍缓存。
+#
+# _mesh_triangles 返回的是未归一化、未限量的三角面数组（形状 (N, 3, 3)），
+# 供图片检索做像素比较用；这里在其基础上做浏览器画布需要的两件事：
+# 按等间隔抽样封顶三角面数量（多结果卡片同屏渲染的性能约束），以及
+# 居中 + 按最大跨度缩放到单位坐标——两者都不会写回缓存，每次请求现算，
+# 计算量在封顶后的三角面规模上是毫秒级，不值得为此再加一层缓存。
+_MESH_MAX_TRIANGLES = 1800  # 与 cad/viewer.py 的 MAX_TRIANGLES 取值一致：
+# 190~260px 的预览框分辨不出三千面与一千八百面的差别，取后者换取帧率。
+
+
+def _prepare_mesh_payload(triangles: np.ndarray, max_triangles: int) -> dict[str, Any]:
+    if len(triangles) > max_triangles:
+        stride = max(1, len(triangles) // max_triangles)
+        triangles = triangles[::stride][:max_triangles]
+    points = triangles.reshape(-1, 3)
+    mins, maxs = points.min(axis=0), points.max(axis=0)
+    center = (mins + maxs) / 2
+    span = max(float((maxs - mins).max()), 1e-6)
+    normalized = (points - center) / span
+    vertices = normalized.astype(np.float32).ravel().tolist()
+    # 三角面数组本就是逐面独立的顶点（不共享），因此索引就是顺序自然数——
+    # 不做顶点去重合并：那需要额外的哈希/合并步骤换来的顶点数收益，在
+    # 封顶后的规模（至多 1800 面 = 5400 个顶点）上不值得，前端用
+    # computeVertexNormals() 在未共享顶点上算出的正是每面法线，效果等同于
+    # 平面着色（flat shading），与目录缩略图的 VTK 渲染观感一致。
+    indices = list(range(len(points)))
+    return {"vertices": vertices, "indices": indices, "triangle_count": int(len(triangles))}
+
+
+@app.get("/mesh/{part_id}")
+def get_mesh(part_id: str) -> JSONResponse:
+    """导出归一化三角网格供 Three.js 查看器渲染（工业化计划 W4）。"""
+
+    record = find_part_by_id(part_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"图号 {part_id!r} 未在 CAD 目录中找到")
+    source = PROJECT_ROOT / str(record.get("source_file") or "")
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail=f"源文件不存在：{record.get('source_file')}")
+    try:
+        triangles = _mesh_triangles(str(source.resolve()))
+    except Exception as error:  # noqa: BLE001 - API 请求边界，同其它检索端点说明
+        logger.exception("网格导出失败", extra={"part_id": part_id})
+        raise HTTPException(status_code=500, detail=f"网格解析失败：{error}") from error
+    payload = _prepare_mesh_payload(triangles, _MESH_MAX_TRIANGLES)
+    # 网格随源文件内容确定性生成（_mesh_triangles 已按文件 MD5 缓存），
+    # 允许浏览器/CDN 缓存一天；源文件几乎不会在没有重建目录的情况下原地变化。
+    return JSONResponse(content=payload, headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ---- 前端静态托管（W1，见 WEB_FRONTEND_MIGRATION.md）----
