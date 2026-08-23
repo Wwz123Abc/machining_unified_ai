@@ -27,6 +27,7 @@ TTL 清理，不在这次范围内提前做。
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -39,21 +40,24 @@ from typing import Any
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
 
 from machining_unified.cad.retrieval import load_cad_catalog
-from machining_unified.cad.visual import _mesh_triangles
+from machining_unified.cad.visual import _mesh_triangles, cached_thumbnail
 from machining_unified.config.logging_setup import configure_logging
 from machining_unified.config.paths import API_JOB_STORE_DIR, PROJECT_ROOT, WEB_DIST_DIR
 from machining_unified.dto import GeometryHit, HybridHit, SemanticHit, VisualHit
 from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready
+from machining_unified.knowledge.manifests import KNOWN_PART_FAMILIES, set_part_family_override
+from machining_unified.knowledge.vendor_classification import vendor_category_options
 from machining_unified.observability import health
 from machining_unified.observability.metrics import evaluate_alerts, record_query, snapshot
 from machining_unified.services.model_search import save_step_upload, search_by_image, search_by_step, search_by_text
 from machining_unified.services.plm_connector import find_part_by_id, validate_bom
+from machining_unified.storage.data_status import FAMILY_LABELS, catalog_rows, collect_data_status
 
 logger = configure_logging()
 app = FastAPI(title="工艺智核检索服务", version="1.0.0")
@@ -344,6 +348,119 @@ def _prepare_mesh_payload(triangles: np.ndarray, max_triangles: int) -> dict[str
     # 平面着色（flat shading），与目录缩略图的 VTK 渲染观感一致。
     indices = list(range(len(points)))
     return {"vertices": vertices, "indices": indices, "triangle_count": int(len(triangles))}
+
+
+_FAMILY_OPTIONS = tuple(FAMILY_LABELS.values())
+
+
+# ---- 零件库（W3，见 WEB_FRONTEND_MIGRATION.md）----
+@app.get("/catalog/overview")
+def catalog_overview() -> dict[str, Any]:
+    """包装 storage/data_status.collect_data_status()，供零件库页顶部状态卡片使用。"""
+
+    status = collect_data_status()
+    return {
+        "catalog_count": status["catalog_count"],
+        "catalog_mtime": status["catalog_mtime"],
+        "attributed_count": status["attributed_count"],
+        "stores": [
+            {"key": s.key, "purpose": s.purpose, "count": s.count, "mtime": s.mtime, "error": s.error}
+            for s in status["stores"]
+        ],
+        "ledger": status["ledger"],
+        "multimodal_manifest": status["multimodal_manifest"],
+        "healthy": status["healthy"],
+        "issues": status["issues"],
+        "family_options": list(_FAMILY_OPTIONS),
+        "vendor_category_options": vendor_category_options(),
+    }
+
+
+@app.get("/catalog/rows")
+def catalog_rows_endpoint() -> list[dict[str, Any]]:
+    """目录浏览表格数据。508 条全量返回，分页/筛选交给前端 el-table 本地处理——
+    这个规模（对照 CLAUDE.md 的 ANN 索引门槛：<5000 时线性扫描是毫秒级）不值得
+    为分页/筛选另起一套服务端查询参数协议，客户端过滤响应更快、实现也更简单。
+    """
+
+    return catalog_rows()
+
+
+# cached_thumbnail() 底层的 VTK 离屏渲染管线（cad/visual._thumbnail_render_pipeline）
+# 按设计跨整个目录复用同一个离屏 OpenGL 上下文（省去每条记录重开上下文的
+# ~0.2~0.3s 固定开销）。这个设计在 Streamlit 里是安全的——一次脚本重跑内
+# 缩略图是在同一个线程里逐条 for 循环渲染，从不并发。HTTP 场景不一样：
+# 一页表格渲染会让浏览器同时发出约 20 个并发缩略图请求，FastAPI 对同步
+# def 端点默认丢进线程池执行。**只加一把锁不够**：真实复现过——WGL 上下文
+# 有线程亲和性，`wglMakeCurrent` 把上下文绑定到"当前调用它的那个线程"，
+# 用完不会自动解绑；锁只保证不并发执行，不保证每次执行都在同一个线程上，
+# 而 FastAPI 线程池会在多个 worker 线程间轮转。第一个请求把上下文绑定到
+# 线程 A 后，后续请求即使被锁串行化到线程 B/C/D，`wglMakeCurrent` 依然会
+# 失败（日志刷屏 "wglMakeCurrent failed... error 170"，此后这一进程里的
+# 缩略图全部 500，永久性的，不是偶发）。真正的修法是保证每次渲染都发生在
+# 同一个操作系统线程上——用一个只有 1 个 worker 的专属线程池承接所有
+# VTK 渲染调用，而不是让它落在 FastAPI 的通用线程池里。
+_thumbnail_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vtk-thumbnail")
+
+
+@app.get("/catalog/thumbnail/{part_id}")
+def catalog_thumbnail(part_id: str) -> Response:
+    """目录浏览表格的缩略图列。只读磁盘网格缓存命中才出图（cached_thumbnail
+    的既有语义：不在这里触发任何 STEP 重新解析），未命中返回一张空白占位图，
+    与 Streamlit 版 status_components.py 的 _BLANK_THUMBNAIL 同一处理方式——
+    避免把"还没被检索碰过、没有网格缓存"误读成"渲染失败"。
+    """
+
+    record = find_part_by_id(part_id)
+    image = _thumbnail_executor.submit(cached_thumbnail, record, 180).result() if record is not None else None
+    if image is None:
+        image = Image.new("RGB", (180, 180), "white")
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=85)
+    return Response(content=buffer.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/catalog/{part_id}/similar")
+def catalog_similar(part_id: str, top_k: int = 5) -> dict[str, Any]:
+    """零件库"以此零件发起检索"：对已在目录里的零件重新跑一次几何相似检索，
+    只读、不写任何数据——直接复用 search_by_step，不重新实现一遍算法。
+    与 Streamlit 版 status_components._run_search_from_row 行为一致：只展示
+    geometry 区，不展示 identical/semantic（选中的零件本来就是目录里的记录，
+    identical 区找到的只会是它自己或指纹碰撞的干扰项，对这个场景没有信息量）。
+    """
+
+    record = find_part_by_id(part_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"图号 {part_id!r} 未在 CAD 目录中找到")
+    source = PROJECT_ROOT / str(record.get("source_file") or "")
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail=f"源文件不存在：{record.get('source_file')}")
+    try:
+        result = search_by_step(source, top_k=top_k)
+    except Exception as error:  # noqa: BLE001 - API 请求边界，同其它检索端点说明
+        logger.exception("以目录零件发起检索失败", extra={"part_id": part_id})
+        raise HTTPException(status_code=500, detail=f"检索失败：{error}") from error
+    return {"geometry": [_geometry_hit_to_dict(hit) for hit in result.geometry]}
+
+
+class ClassificationOverrideRequest(BaseModel):
+    part_id: str
+    part_family: str
+
+
+@app.post("/catalog/classifications")
+def save_classification_override(request: ClassificationOverrideRequest) -> dict[str, Any]:
+    """人工复核零件族分类回写（工业化计划 L2）。O5 第一个写接口——校验族白名单，
+    原子落盘（复用 knowledge/manifests.set_part_family_override，不重新实现）。
+    """
+
+    if request.part_family not in KNOWN_PART_FAMILIES:
+        raise HTTPException(
+            status_code=400, detail=f"未知的零件族代码：{request.part_family!r}，只能是 {KNOWN_PART_FAMILIES} 之一"
+        )
+    set_part_family_override(request.part_id, request.part_family, updated_by="Web 面板人工复核")
+    logger.info("零件族人工复核已保存", extra={"part_id": request.part_id, "part_family": request.part_family})
+    return {"saved": True, "part_id": request.part_id, "part_family": request.part_family}
 
 
 @app.get("/mesh/{part_id}")
