@@ -47,10 +47,38 @@ export interface StepSearchResponse {
   semantic: unknown[];
 }
 
+export interface StructuredQuery {
+  part_id: string | null;
+  category: string | null;
+  attributes: Record<string, string>;
+  keywords: string | null;
+  raw_category_label: string | null;
+}
+
+export interface RerankedHit extends HybridHit {
+  reason: string;
+}
+
 export interface TextSearchResponse {
-  semantic: unknown[];
-  hybrid: HybridHit[];
-  families: string[];
+  needs_clarification: boolean;
+  clarification_question?: string | null;
+  hybrid?: HybridHit[];
+  families?: string[];
+  nl_structured?: StructuredQuery | null;
+  nl_note?: string | null;
+  reranked?: RerankedHit[] | null;
+  rerank_degraded_reason?: string | null;
+}
+
+export interface KgRelation {
+  relation: string;
+  node: string;
+}
+
+export interface KgRelationsResponse {
+  ready: boolean;
+  facts: KgRelation[];
+  candidates: KgRelation[];
 }
 
 export interface ImageJobSubmitResponse {

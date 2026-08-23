@@ -50,7 +50,7 @@ from machining_unified.cad.visual import _mesh_triangles, cached_thumbnail
 from machining_unified.config.logging_setup import configure_logging
 from machining_unified.config.paths import API_JOB_STORE_DIR, PROJECT_ROOT, WEB_DIST_DIR
 from machining_unified.dto import GeometryHit, HybridHit, SemanticHit, VisualHit
-from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready
+from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready, expand_part_relations
 from machining_unified.knowledge.manifests import KNOWN_PART_FAMILIES, set_part_family_override
 from machining_unified.knowledge.vendor_classification import vendor_category_options
 from machining_unified.observability import health
@@ -128,6 +128,11 @@ def _on_startup() -> None:
 class TextSearchRequest(BaseModel):
     query: str
     top_k: int = 3
+    # N1-N4（自然语言理解、LLM 重排）默认关闭，行为与旧版一致；
+    # 显式开启时才会走翻译层/重排层，两者独立可选，对齐 Streamlit 版
+    # 两个复选框（app_pages/model_search.py 的 nl_enabled/rerank_enabled）。
+    nl_enabled: bool = False
+    rerank_enabled: bool = False
 
 
 def _geometry_hit_to_dict(hit: GeometryHit) -> dict[str, Any]:
@@ -210,23 +215,141 @@ def metrics_endpoint() -> dict[str, Any]:
     return {**current, "alerts": evaluate_alerts(current)}
 
 
+def _structured_query_to_dict(structured: Any) -> dict[str, Any]:
+    return {
+        "part_id": structured.part_id,
+        "category": structured.category,
+        "attributes": dict(structured.attributes),
+        "keywords": structured.keywords,
+        "raw_category_label": structured.raw_category_label,
+    }
+
+
+def _reranked_hit_to_dict(item: Any) -> dict[str, Any]:
+    hit = _hybrid_hit_to_dict(item.hit)
+    hit["reason"] = item.reason
+    return hit
+
+
+def _run_text_search(query_text: str, nl_enabled: bool, rerank_enabled: bool, top_k: int) -> dict[str, Any]:
+    """文字检索用例编排：可选自然语言翻译（N1/N3）+ 可选 LLM 重排（N4）。
+
+    与 app_pages/model_search.py 的同名函数是同一段编排逻辑的两份独立实现
+    （Streamlit 页面文件属于 UI 层，不适合被 API 服务反向 import），行为
+    必须保持一致——任何一处改动都要同步到另一处，靠这段注释而不是共享
+    函数体来提醒，因为两个入口的调用约定（st.session_state vs HTTP 请求/
+    响应）本身就不同，硬拆共享函数收益有限，反而增加间接层。
+    """
+
+    from machining_unified.services.nl_search import search_by_natural_language
+    from machining_unified.services.rerank import rerank_with_llm
+
+    nl_structured = None
+    nl_note = None
+    reranked = None
+    rerank_degraded_reason = None
+
+    if rerank_enabled:
+        wide_top_k = max(20, top_k)
+        if nl_enabled:
+            results, nl_structured, nl_note = search_by_natural_language(query_text, top_k=wide_top_k)
+        else:
+            results = search_by_text(query_text, top_k=wide_top_k)
+        rerank_result = rerank_with_llm(query_text, results.hybrid)
+        if rerank_result.needs_clarification:
+            return {"clarification_pending": True, "clarification_question": rerank_result.clarification_question}
+        reranked = rerank_result.ranked[:top_k]
+        rerank_degraded_reason = rerank_result.degraded_reason
+    else:
+        if nl_enabled:
+            results, nl_structured, nl_note = search_by_natural_language(query_text, top_k=top_k)
+        else:
+            results = search_by_text(query_text, top_k=top_k)
+
+    return {
+        "clarification_pending": False,
+        "results": results,
+        "nl_structured": nl_structured,
+        "nl_note": nl_note,
+        "reranked": reranked,
+        "rerank_degraded_reason": rerank_degraded_reason,
+    }
+
+
+def _text_search_response(outcome: dict[str, Any]) -> dict[str, Any]:
+    if outcome["clarification_pending"]:
+        return {"needs_clarification": True, "clarification_question": outcome["clarification_question"]}
+    result = outcome["results"]
+    reranked = outcome["reranked"]
+    return {
+        "needs_clarification": False,
+        "hybrid": [_hybrid_hit_to_dict(hit) for hit in result.hybrid],
+        "families": list(result.families),
+        "nl_structured": _structured_query_to_dict(outcome["nl_structured"]) if outcome["nl_structured"] else None,
+        "nl_note": outcome["nl_note"],
+        "reranked": [_reranked_hit_to_dict(item) for item in reranked] if reranked is not None else None,
+        "rerank_degraded_reason": outcome["rerank_degraded_reason"],
+    }
+
+
 @app.post("/search/text")
 def search_text(request: TextSearchRequest) -> dict[str, Any]:
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="query 不能为空")
     started = time.perf_counter()
     try:
-        result = search_by_text(request.query.strip(), top_k=request.top_k)
+        outcome = _run_text_search(request.query.strip(), request.nl_enabled, request.rerank_enabled, request.top_k)
     except Exception as error:  # noqa: BLE001 - API 请求边界，同 app.py 的 UI 请求边界说明
         record_query("文字描述", time.perf_counter() - started, success=False)
         logger.exception("文字检索失败", extra={"query_length": len(request.query)})
         raise HTTPException(status_code=500, detail=str(error)) from error
     record_query("文字描述", time.perf_counter() - started, success=True)
-    return {
-        "semantic": [_semantic_hit_to_dict(hit) for hit in result.semantic],
-        "hybrid": [_hybrid_hit_to_dict(hit) for hit in result.hybrid],
-        "families": list(result.families),
-    }
+    return _text_search_response(outcome)
+
+
+class TextSearchClarifyRequest(BaseModel):
+    original_query: str
+    supplement: str = ""
+    nl_enabled: bool = False
+    top_k: int = 3
+
+
+@app.post("/search/text/clarify")
+def search_text_clarify(request: TextSearchClarifyRequest) -> dict[str, Any]:
+    """N4 追问补充后重新检索：对齐 Streamlit 版"补充后重新检索"按钮——
+    追问只发生在 rerank_enabled=True 的路径里，补充后固定仍走 rerank_enabled=True
+    （不是把决定权交还前端，与既有实现同一约定）。
+    """
+
+    combined_query = (
+        f"{request.original_query}；补充信息：{request.supplement.strip()}"
+        if request.supplement.strip()
+        else request.original_query
+    )
+    started = time.perf_counter()
+    try:
+        outcome = _run_text_search(combined_query, request.nl_enabled, True, request.top_k)
+    except Exception as error:  # noqa: BLE001 - API 请求边界，同其它检索端点说明
+        record_query("文字描述", time.perf_counter() - started, success=False)
+        logger.exception("追问补充检索失败", extra={"combined_query": combined_query})
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    record_query("文字描述", time.perf_counter() - started, success=True)
+    return _text_search_response(outcome)
+
+
+@app.get("/kg/{part_id}")
+def kg_relations(part_id: str) -> dict[str, Any]:
+    """零件的知识图谱直接邻域（工业化计划 W5）。冷缓存构图约 55~90s，
+    不能让请求在这里干等——`ensure_knowledge_graph_ready()` 未就绪时立即
+    返回 `ready=false`（后台线程已在预热，下次请求即可命中磁盘缓存），
+    对齐 Streamlit 版 render_graph_relations 的处理方式。facts（导入资料
+    事实）与 candidates（几何规则候选）分开返回，前端不得合并展示。
+    """
+
+    if not ensure_knowledge_graph_ready():
+        return {"ready": False, "facts": [], "candidates": []}
+    relations = expand_part_relations(part_id)
+    return {"ready": True, "facts": relations["facts"], "candidates": relations["candidates"]}
 
 
 @app.post("/search/step")

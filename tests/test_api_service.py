@@ -96,8 +96,27 @@ def test_search_text() -> None:
     response = httpx.post(f"{BASE}/search/text", json={"query": "带键槽的轴类零件", "top_k": 3}, timeout=30)
     check("状态码 200", response.status_code == 200, str(response.status_code))
     body = response.json()
+    # W5 起 /search/text 不再回传 semantic 字段——语义分支 2026-08-17 起
+    # 就不再单独展示给用户（CLAUDE.md 第 12 节），W5 把这条原则一并
+    # 落到 API 契约里，不是遗漏。
+    check("不含 semantic 字段（W5 起已移除）", "semantic" not in body, str(list(body.keys())))
+    check("needs_clarification 为 False", body["needs_clarification"] is False)
     check("hybrid 结果非空", len(body["hybrid"]) > 0, str(len(body.get("hybrid", []))))
-    check("semantic 结果非空", len(body["semantic"]) > 0)
+
+    # N1：自然语言理解开启时应返回结构化识别结果
+    response = httpx.post(
+        f"{BASE}/search/text",
+        json={"query": "带法兰的轴承座，材质是45钢", "top_k": 3, "nl_enabled": True},
+        timeout=30,
+    )
+    check("NL 状态码 200", response.status_code == 200, str(response.status_code))
+    nl_body = response.json()
+    check(
+        "NL 识别出材料=45钢",
+        nl_body.get("nl_structured", {}).get("attributes", {}).get("material") == "45钢",
+        str(nl_body.get("nl_structured")),
+    )
+    check("NL 命中 TEACH-CAD-001", any(hit["part_id"] == "TEACH-CAD-001" for hit in nl_body["hybrid"]), str(nl_body["hybrid"]))
 
     response = httpx.post(f"{BASE}/search/text", json={"query": "  ", "top_k": 3}, timeout=10)
     check("空查询返回 400", response.status_code == 400, str(response.status_code))

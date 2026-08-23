@@ -1,6 +1,7 @@
 import type {
   ImageJobStatusResponse,
   ImageJobSubmitResponse,
+  KgRelationsResponse,
   StepSearchResponse,
   TextSearchResponse,
   VisualHit,
@@ -29,12 +30,38 @@ async function assertOk(response: Response): Promise<void> {
   }
 }
 
-export async function searchText(query: string, topK: number): Promise<TextSearchResponse> {
+export async function searchText(
+  query: string,
+  topK: number,
+  nlEnabled: boolean,
+  rerankEnabled: boolean,
+): Promise<TextSearchResponse> {
   const response = await fetch("/search/text", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, top_k: topK }),
+    body: JSON.stringify({ query, top_k: topK, nl_enabled: nlEnabled, rerank_enabled: rerankEnabled }),
   });
+  await assertOk(response);
+  return response.json();
+}
+
+export async function clarifyTextSearch(
+  originalQuery: string,
+  supplement: string,
+  nlEnabled: boolean,
+  topK: number,
+): Promise<TextSearchResponse> {
+  const response = await fetch("/search/text/clarify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ original_query: originalQuery, supplement, nl_enabled: nlEnabled, top_k: topK }),
+  });
+  await assertOk(response);
+  return response.json();
+}
+
+export async function getKgRelations(partId: string): Promise<KgRelationsResponse> {
+  const response = await fetch(`/kg/${encodeURIComponent(partId)}`);
   await assertOk(response);
   return response.json();
 }
