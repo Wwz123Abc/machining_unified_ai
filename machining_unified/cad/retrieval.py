@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from machining_unified.config.paths import CAD_CATALOG_PATH
 from machining_unified.config.retrieval_params import get_retrieval_params
+
+logger = logging.getLogger(__name__)
 
 # 本模块是可解释、以几何为先的“以模型搜模型”分支。
 # 它不依赖 Chroma，因此向量索引故障不会影响结构相似检索。
@@ -160,6 +163,110 @@ def score_cad_similarity(query: dict[str, Any], candidate: dict[str, Any]) -> tu
     return round(min(1.0, score / weight_total), 4), reasons
 
 
+# 强指纹身份过滤（工业化计划 I1）：候选须同时满足这些字段"全等"才算
+# "几何一致（identity）"，而不是"加权相似（similarity）"——两者语义不同，
+# 不能用同一套打分混排（"证据分层"是本项目的既有原则）。容差用取整实现
+# （而不是独立定义 epsilon 常量），是因为这套取整口径就是 2026-08-19
+# 实测出"全库指纹冲突 27 组 / 62 件"这个基线的口径本身——用不同的容差
+# 会算出不同的组数，指纹定义和验收基线必须是同一套数字，不能各用各的。
+_RADIUS_ROUND_DECIMALS = 2
+_VOLUME_ROUND_DECIMALS = 1
+_BBOX_ROUND_DECIMALS = 2
+
+
+def compute_fingerprint(record: dict[str, Any]) -> tuple[Any, ...] | None:
+    """计算强指纹身份键：族 + 实体/面/边/顶点数 + 圆柱半径集合 + 体积 + 包围盒比例。
+
+    任一关键字段缺失（常见于低置信度的文本降级解析记录）时返回 ``None``，
+    调用方必须把 ``None`` 当作"无法参与身份比较"处理，绝不能让缺失字段
+    互相当成"都是 None 所以相等"而误判成同一个零件。
+    """
+
+    features = record.get("features", {})
+    bbox = features.get("bounding_box") or {}
+    dims = [bbox.get("length_x_mm"), bbox.get("length_y_mm"), bbox.get("length_z_mm")]
+    if any(value is None for value in dims):
+        return None
+    solid_count = features.get("solid_count")
+    face_count = features.get("face_count")
+    edge_count = features.get("edge_count")
+    vertex_count = features.get("vertex_count")
+    volume = features.get("volume_mm3")
+    part_family = record.get("part_family")
+    if None in (solid_count, face_count, edge_count, vertex_count, volume, part_family):
+        return None
+    radii = tuple(sorted(round(float(r), _RADIUS_ROUND_DECIMALS) for r in features.get("cylindrical_radii_mm") or []))
+    sorted_dims = tuple(round(float(d), _BBOX_ROUND_DECIMALS) for d in sorted(dims))
+    return (
+        part_family,
+        int(solid_count),
+        int(face_count),
+        int(edge_count),
+        int(vertex_count),
+        radii,
+        round(float(volume), _VOLUME_ROUND_DECIMALS),
+        sorted_dims,
+    )
+
+
+def retrieve_identical_cad(query: dict[str, Any], top_k: int = 20) -> list[dict[str, Any]]:
+    """强指纹身份检索（工业化计划 I1 的 L0 层）：找"指纹全等"的候选。
+
+    只是候选身份，不是身份证明——指纹全等的候选里既有真孪生（同一物理
+    零件在不同资料里以不同图号出现），也有真不同的零件恰好撞上同一组
+    可测量维度（已实测 27 组冲突里就混着这两种）。L1 归一化几何验证
+    （I2）负责在这份候选之上做进一步击杀假阳性；本函数只负责"L0 候选"
+    这一层，不代替 L1 做判断。
+
+    与 ``retrieve_similar_cad`` 是两套独立的分区（"几何一致 identity" vs
+    "加权相似 similarity"），不合并排序、不共用分数语义——一致要么是
+    1.0（指纹全等），要么不在这个列表里，没有中间态。
+    """
+
+    query_fingerprint = compute_fingerprint(query)
+    if query_fingerprint is None:
+        return []
+    query_part_id = query.get("part_id")
+    results: list[dict[str, Any]] = []
+    for candidate in load_cad_catalog():
+        if candidate.get("part_id") == query_part_id:
+            continue
+        if compute_fingerprint(candidate) != query_fingerprint:
+            continue
+        results.append(
+            {
+                "part_id": candidate.get("part_id"),
+                "model_group_id": candidate.get("model_group_id", candidate.get("part_id")),
+                "model_group_type": candidate.get("model_group_type", "单模型"),
+                "component_count": candidate.get("group_component_count", 1),
+                "file_name": candidate.get("file_name"),
+                "source_file": candidate.get("source_file"),
+                "score": 1.0,
+                "reasons": ["指纹全等：族 / 实体数 / 面数 / 边数 / 顶点数 / 圆柱半径集合 / 体积 / 包围盒比例"],
+                "search_text": candidate.get("search_text", ""),
+                "volume_mm3": candidate.get("features", {}).get("volume_mm3"),
+                "updated_at": candidate.get("updated_at"),
+            }
+        )
+    return results[:top_k]
+
+
+def retrieve_verified_identical_cad(query: dict[str, Any], top_k: int = 20) -> list[dict[str, Any]]:
+    """L0 + L1 合并入口（工业化计划 I2）：指纹全等的候选里，只保留通过
+    归一化几何验证的那些。
+
+    单独成一个函数，而不是让每个调用方各自拼一遍"先 L0 再挨个 L1 过滤"，
+    是因为这个组合逻辑现在有两处真实调用方（``services/model_search.py``
+    的 ``search_by_step``、``services/identity_eval.py`` 的黄金集回放）——
+    两处必须用同一套"L0 之后再验证"的定义，不能各写一遍、以后改阈值时
+    漏改一处。
+    """
+
+    from machining_unified.cad.verify_identity import verify_identity
+
+    return [item for item in retrieve_identical_cad(query, top_k=top_k) if verify_identity(query, item).verified]
+
+
 def retrieve_similar_cad(query: dict[str, Any], top_k: int = 5) -> list[dict[str, Any]]:
     """Return independent part-level results; group metadata is display context only."""
 
@@ -181,9 +288,99 @@ def retrieve_similar_cad(query: dict[str, Any], top_k: int = 5) -> list[dict[str
                 "score": score,
                 "reasons": reasons,
                 "search_text": candidate.get("search_text", ""),
+                "volume_mm3": candidate.get("features", {}).get("volume_mm3"),
+                "updated_at": candidate.get("updated_at"),
             }
         results.append(result)
     return sorted(results, key=lambda item: item["score"], reverse=True)[:top_k]
+
+
+# 相似度分支的真实几何精排（用户反馈：0.96 分的"相似"结果与查询模型拓扑
+# 完全不同——箱体壳体 vs 弯折钩状支架）。根因：本库 99.4% 零件没有材料/
+# 工艺等设计属性，``score_cad_similarity`` 实际只剩 5 个信号在起作用
+# （族标签、包络比例、有无圆柱面/平面、加工特征候选交集），全是粗糙的
+# 存在性/比例判断，不比较真实拓扑，两个形状完全不同的零件只要凑巧共享
+# 这几项就能打到 0.96。用 I2 已验证的归一化 Chamfer 距离重排，"相似"
+# 才是真的比较形状，不是比较几个弱特征是否都命中。
+#
+# 全库直接算 Chamfer 太贵（每对约 0.3~0.4s，508 条要几分钟），因此两阶段：
+# 先用 ``score_cad_similarity`` 粗召回一个足够宽的候选池，再只对池内候选
+# 算真实几何距离重排——粗特征负责"捞得到"，真实距离负责"排得准"，与
+# ``_rerank_semantic_by_geometry``（语义捞候选、几何分排序）同一个分工。
+# 候选池大小设上限（不随 top_k 无限增长），避免用户把返回数量上限调到 8
+# 时单次查询要算 60+ 对 Chamfer 距离。
+SHAPE_RERANK_CANDIDATE_FACTOR = 8
+SHAPE_RERANK_CANDIDATE_MIN = 20
+SHAPE_RERANK_CANDIDATE_MAX = 40
+
+
+def retrieve_similar_cad_by_shape(
+    query: dict[str, Any],
+    top_k: int = 5,
+    exclude_part_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """相似度分支：粗特征召回候选池 + 真实归一化几何距离精排。
+
+    返回的每条候选 ``score`` 不再是 ``score_cad_similarity`` 的粗特征分，
+    而是 ``max(0, 1 - 归一化 Chamfer 距离)``——真实形状越接近，分数越高，
+    与既有 ``score`` 字段"越高越像"的含义保持一致，断崖截断等下游逻辑
+    不需要改动。原始 Chamfer 距离本身写进 ``reasons`` 首项，供人工核实
+    真实数值，不是只给一个转换后的分数让人猜含义。
+
+    查询模型无法网格化（罕见但会发生，例如极端退化几何）或候选池为空时，
+    退化为粗特征排序（不中断查询、不返回空结果），并记录日志说明原因。
+    """
+
+    from machining_unified.cad.verify_identity import _best_aligned_chamfer_distance
+    from machining_unified.cad.visual import _mesh_triangles
+    from machining_unified.config.paths import PROJECT_ROOT
+
+    excluded = {str(pid) for pid in (exclude_part_ids or ())}
+    pool_size = min(max(top_k * SHAPE_RERANK_CANDIDATE_FACTOR, SHAPE_RERANK_CANDIDATE_MIN), SHAPE_RERANK_CANDIDATE_MAX)
+    coarse_candidates = [
+        item
+        for item in retrieve_similar_cad(query, top_k=pool_size + len(excluded))
+        if str(item["part_id"]) not in excluded
+    ][:pool_size]
+    if not coarse_candidates:
+        return []
+
+    query_source = str(query.get("source_file") or "")
+    query_triangles = None
+    if query_source:
+        try:
+            query_triangles = _mesh_triangles(str((PROJECT_ROOT / query_source).resolve()))
+        except Exception:
+            logger.exception("查询模型网格化失败，相似度分支退回粗特征排序", extra={"source_file": query_source})
+    if query_triangles is None:
+        return coarse_candidates[:top_k]
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for candidate in coarse_candidates:
+        source = candidate.get("source_file")
+        distance = float("inf")
+        if source:
+            try:
+                candidate_triangles = _mesh_triangles(str((PROJECT_ROOT / str(source)).resolve()))
+                distance = _best_aligned_chamfer_distance(query_triangles, candidate_triangles)
+            except Exception:
+                logger.exception("候选网格化/几何距离计算失败，按最远距离排到末位", extra={"part_id": candidate.get("part_id")})
+        scored.append((distance, candidate))
+
+    scored.sort(key=lambda pair: pair[0])
+    ranked: list[dict[str, Any]] = []
+    for distance, candidate in scored[:top_k]:
+        candidate = dict(candidate)
+        if distance == float("inf"):
+            candidate["reasons"] = ["几何轮廓距离计算失败，本条按粗特征排序保留"] + list(candidate.get("reasons", []))
+        else:
+            candidate["score"] = round(max(0.0, 1.0 - distance), 4)
+            candidate["reasons"] = [
+                f"归一化几何轮廓距离 {distance:.4f}（真实网格 Chamfer 距离，越小越接近；"
+                "库内已确认真孪生约 0.02~0.04，明显不同形状约 0.12 以上）"
+            ] + list(candidate.get("reasons", []))
+        ranked.append(candidate)
+    return ranked
 
 
 def detect_modality_conflicts(features: dict[str, Any], cad_record: dict[str, Any] | None) -> list[str]:

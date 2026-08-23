@@ -93,3 +93,29 @@ JSON 日志刻意使用 ASCII 转义（中文形如 `文字`）。日志要经�
 ```powershell
 .\.venv\Scripts\python.exe scripts\check_databases.py
 ```
+
+## Web 前端（进行中，见 `WEB_FRONTEND_MIGRATION.md`）
+
+正在把表现层从 Streamlit 换成 Vue3 + Element Plus（`web/`），检索/知识/存储等底层逻辑不变，由 FastAPI 服务壳（`machining_unified/api/service.py`）统一提供 HTTP 接口。换栈完成前，`app.py` 的 Streamlit 页面仍是默认入口。
+
+本地开发（前端热更新，代理到本机 API）：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --port 8000
+cd web
+npm install
+npm run dev
+```
+
+浏览器访问 `http://localhost:5173`，`vite.config.ts` 已把 `/search`、`/parts`、`/jobs`、`/healthz`、`/metrics`、`/bom`、`/catalog`、`/kg`、`/trend`、`/mesh` 代理到 `127.0.0.1:8000`。
+
+生产构建（单端口，FastAPI 直接托管构建产物）：
+
+```powershell
+cd web
+npm run build
+cd ..
+.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --port 8000
+```
+
+浏览器访问 `http://localhost:8000` 即可；`web/dist` 不存在时服务壳会安静跳过前端挂载，仍以纯 API 模式启动。`web/node_modules`、`web/dist` 已加入 `.gitignore`，`web/package-lock.json` 需要提交以锁定依赖版本。

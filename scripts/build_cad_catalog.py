@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,11 @@ from machining_unified.config.paths import (  # noqa: E402
     CAD_DUPLICATES_PATH,
     CAD_SAMPLES_DIR,
 )
-from machining_unified.knowledge.manifests import resolve_design_metadata  # noqa: E402
+from machining_unified.knowledge.manifests import (  # noqa: E402
+    load_decomposed_parts,
+    resolve_design_metadata,
+    resolve_part_family_override,
+)
 
 logger = configure_logging()
 
@@ -33,6 +38,31 @@ SAMPLE_DIR = CAD_SAMPLES_DIR
 OUTPUT = CAD_CATALOG_PATH
 DUPLICATE_OUTPUT = CAD_DUPLICATES_PATH
 STEP_SUFFIXES = {".step", ".stp"}
+
+# 目录记录的字段版本号。目录文件本身是裸 JSON 数组（不是带顶层元数据的对象），
+# 所有消费方（load_cad_catalog、check_databases.py、各测试）都假定这个形状，
+# 改成顶层包裹对象是破坏性变更；因此版本号打在每条记录里，是纯新增字段，
+# 不影响任何现有读取路径。新增字段（如体积、更新时间）时递增此版本号，
+# 并通过 scripts/migrate_catalog_schema.py 做增量迁移，而不是要求全量重建。
+#
+# v1 -> v2：新增 features.volume_mm3（体积，OCP BRepGProp 实测；文本降级路径
+# 为 None）与顶层 updated_at（目录构建/迁移时间，ISO 8601 UTC）。
+# volume_mm3 需要重新读一遍 STEP 计算体积，不是纯字段搬运，因此这条迁移
+# 由专门脚本 scripts/backfill_volume_and_timestamp.py 承担，不进
+# migrate_catalog_schema.py 的通用字段搬运逻辑。
+#
+# v2 -> v3：新增数据血缘三个字段（工业化计划 D6）——
+# imported_at：这条记录第一次出现在目录里的时间，重建时从旧目录按 part_id
+#   延续，不会因为重跑 build_cad_catalog.py 就被刷新成"现在"；新出现的
+#   part_id 才盖当前时间。没有历史记录可延续时（本次迁移前就存在的记录），
+#   只能诚实地把"开始追踪的时间"当作 imported_at，不能编造更早的假历史。
+# imported_by：写入这条记录的脚本名。项目目前没有用户/鉴权系统（S1 未做），
+#   "谁导入的"只能诚实地回答"哪个脚本"，不能编一个人名或角色出来。
+# assembly_of：来自 knowledge/manifests.load_decomposed_parts() 的
+#   origin_assembly——这是 XCAF 产品树遍历得到的事实，不是目录路径分组的
+#   启发式猜测（同 CLAUDE.md 反复强调的"装配归属只能来自事实边"原则）。
+#   从未被拆解过的教学/单模型没有这个字段来源，保持 None。
+CATALOG_SCHEMA_VERSION = 3
 
 
 def file_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -78,12 +108,22 @@ def _duplicate_source(candidate: dict[str, Any], primary: dict[str, Any]) -> dic
     }
 
 
-def build_catalog(sample_dir: Path = SAMPLE_DIR) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def build_catalog(
+    sample_dir: Path = SAMPLE_DIR,
+    previous_imported_at: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """构建可检索主记录和重复文件清单。
 
     MD5 相同表示文件字节完全一致：仅第一个按路径排序的文件作为主记录解析、入库；
     其余文件不会进入向量库，但会被记录在重复文件清单及主记录的 duplicate_sources 中。
+
+    ``previous_imported_at``：上一版目录里 part_id -> imported_at 的映射，
+    用于让"首次导入时间"在重建后延续，而不是每次重建都被刷新成当前时间——
+    否则这个字段就失去了追溯意义，等价于 updated_at 的重复品。
     """
+    previous_imported_at = previous_imported_at or {}
+    decomposed_ledger = load_decomposed_parts()
+    import_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     candidates: list[dict[str, Any]] = []
     skipped: list[str] = []
     for step_path in sorted(path for path in sample_dir.rglob("*") if path.suffix.lower() in STEP_SUFFIXES):
@@ -134,12 +174,31 @@ def build_catalog(sample_dir: Path = SAMPLE_DIR) -> tuple[list[dict[str, Any]], 
         path = candidate["path"]
         group_folder = candidate["group_folder"]
         record = extract_step_features(path, part_id=str(candidate["part_id"]))
+        # 人工复核覆盖（L2）优先于几何自动分类：在这里、record 落盘前生效，
+        # 之后所有以 record["part_family"] 为准的下游消费方（knowledge/
+        # engineering.py 的 part_family()/enriched_text() 等查询期函数）读到的
+        # 都会是覆盖值，不需要它们各自再实现一遍覆盖查找逻辑。
+        # 注意：search_text（textify_cad_features）不读 part_family，覆盖不会
+        # 改变它——族信息只影响查询期的 BM25/知识图谱路由，不进语义索引文本。
+        override_family = resolve_part_family_override(str(candidate["part_id"]))
+        if override_family:
+            record["part_family"] = override_family
         # 从 BOM 与人工标注清单回填可确认的设计属性；没有来源的字段保持空值。
         # 必须在回填之后重算检索文本，否则这些属性进不了向量库和 BM25。
         record["design_metadata"].update(resolve_design_metadata(str(candidate["part_id"])))
         record["search_text"] = textify_cad_features(record)
+        part_id = str(candidate["part_id"])
         record.update(
             {
+                "schema_version": CATALOG_SCHEMA_VERSION,
+                "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                # 首次出现的记录才盖当前时间；已在旧目录里见过的 part_id 延续
+                # 原有的 imported_at，不会因为重建目录就被刷新。
+                "imported_at": previous_imported_at.get(part_id, import_stamp),
+                "imported_by": "build_cad_catalog.py",
+                # 只从拆解台账（XCAF 产品树遍历得到的事实）取值，不用目录路径分组
+                # 的启发式猜测；没被拆解过的教学/单模型没有这个字段来源。
+                "assembly_of": decomposed_ledger.get(part_id, {}).get("origin_assembly"),
                 "source_file": candidate["source_file"],
                 "source_type": candidate["source_type"],
                 "model_group_id": f"GROUP-{group_folder}" if group_folder else candidate["part_id"],
@@ -186,9 +245,26 @@ def validate_records(records: list[dict[str, Any]], duplicate_records: list[dict
             raise ValueError(f"Catalog validation failed: wrong primary link for {duplicate['source_file']}")
 
 
+def _load_previous_imported_at() -> dict[str, str]:
+    """读旧目录（如果存在）取 part_id -> imported_at，供本次构建延续。"""
+    if not OUTPUT.is_file():
+        return {}
+    try:
+        previous_records = json.loads(OUTPUT.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("旧目录不可读，本次全部记录视为首次导入", exc_info=True)
+        return {}
+    return {
+        str(record["part_id"]): str(record["imported_at"])
+        for record in previous_records
+        if isinstance(record, dict) and record.get("imported_at")
+    }
+
+
 def main() -> None:
     logger.info("开始构建 CAD 目录", extra={"sample_dir": str(SAMPLE_DIR)})
-    records, duplicate_records = build_catalog()
+    previous_imported_at = _load_previous_imported_at()
+    records, duplicate_records = build_catalog(previous_imported_at=previous_imported_at)
     validate_records(records, duplicate_records)
     degraded = [r["part_id"] for r in records if r["features"].get("geometry_confidence") != "high"]
     backfilled = [r["part_id"] for r in records if any(v not in (None, [], "") for v in r["design_metadata"].values())]

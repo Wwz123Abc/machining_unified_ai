@@ -112,11 +112,22 @@ class SizeProximityWeights:
 
 
 @dataclass(frozen=True)
+class ResultDisplayParams:
+    """结果展示策略。不是打分权重，是排序结果出来之后"展示多少条"的规则。"""
+
+    # 断崖截断阈值：排名 i 的分数低于榜首这个比例时视为"跟不上"，自动截断。
+    # 几何/混合/视觉三个展示分支共用同一条规则——原因见
+    # services/model_search.py 里 _cliff_truncate 的说明，这里不重复。
+    cliff_ratio: float = 0.7
+
+
+@dataclass(frozen=True)
 class RetrievalParams:
     ensemble: EnsembleRetrieverWeights = EnsembleRetrieverWeights()
     hybrid: HybridScoreWeights = HybridScoreWeights()
     geometry_similarity: GeometrySimilarityWeights = GeometrySimilarityWeights()
     size_proximity: SizeProximityWeights = SizeProximityWeights()
+    result_display: ResultDisplayParams = ResultDisplayParams()
 
 
 _SECTIONS: dict[str, type] = {
@@ -124,6 +135,7 @@ _SECTIONS: dict[str, type] = {
     "hybrid": HybridScoreWeights,
     "geometry_similarity": GeometrySimilarityWeights,
     "size_proximity": SizeProximityWeights,
+    "result_display": ResultDisplayParams,
 }
 
 # 非数值字段的取值白名单。写错模式必须立刻失败，不能退化成"按默认模式算"——

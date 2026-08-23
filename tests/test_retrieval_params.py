@@ -152,12 +152,48 @@ def test_weights_actually_affect_scoring() -> None:
     check("恢复配置后分数回到基线", restored == baseline, f"{restored} vs {baseline}")
 
 
+def test_cliff_ratio_actually_affects_truncation() -> None:
+    """证明 result_display.cliff_ratio 真的接进了 _cliff_truncate，不是摆设（工业化计划 M4）。"""
+    print("\n== 配置确实影响断崖截断 ==")
+    import machining_unified.services.model_search as model_search
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _FakeHit:
+        score: float
+
+    # 榜首 1.0，后面依次 0.75/0.65/0.5：默认 0.7 会在 0.65 处截断（低于 0.7 的都砍掉），
+    # 放宽到 0.4 应该全部保留——同一份分数序列，只靠改配置就能观察到不同的截断位置。
+    items = tuple(_FakeHit(score=score) for score in (1.0, 0.75, 0.65, 0.5))
+
+    original = model_search.get_retrieval_params
+    try:
+        model_search.get_retrieval_params = lambda: rp.RetrievalParams(
+            result_display=rp.ResultDisplayParams(cliff_ratio=0.7)
+        )
+        strict = model_search._cliff_truncate(items)
+
+        model_search.get_retrieval_params = lambda: rp.RetrievalParams(
+            result_display=rp.ResultDisplayParams(cliff_ratio=0.4)
+        )
+        lenient = model_search._cliff_truncate(items)
+    finally:
+        model_search.get_retrieval_params = original
+
+    check("cliff_ratio=0.7 截到 2 条（0.65/0.5 低于 0.7 的门槛）", len(strict) == 2, f"{len(strict)} 条：{[h.score for h in strict]}")
+    check("cliff_ratio=0.4 放宽后 4 条全部保留", len(lenient) == 4, f"{len(lenient)} 条：{[h.score for h in lenient]}")
+
+    restored = model_search._cliff_truncate(items)
+    check("恢复配置后截断结果回到基线", len(restored) == len(strict), f"{len(restored)} vs {len(strict)}")
+
+
 def main() -> int:
     for test in (
         test_shipped_file_matches_code_defaults,
         test_partial_override,
         test_validation_rejects_bad_config,
         test_weights_actually_affect_scoring,
+        test_cliff_ratio_actually_affects_truncation,
     ):
         try:
             test()

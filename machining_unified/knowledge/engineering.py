@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from collections import defaultdict
 from functools import lru_cache
 from typing import Any
@@ -250,6 +251,61 @@ def _cached_knowledge_graph(catalog_mtime_ns: int) -> tuple[str, ...]:
         graph = build_knowledge_graph()
         _write_knowledge_graph_cache(graph, catalog_mtime_ns)
     return (json.dumps(graph, ensure_ascii=False),)
+
+
+# 后台预热：冷缓存的构图代价（508 条目录实测 55~90 秒）不该由"第一个点开
+# 结果卡片的用户"独自承担。预热只解决"谁来付出这份代价"，不改变
+# expand_part_relations 本身的同步语义——测试（尤其 R2 门禁）和其它服务端
+# 调用方依赖它总是返回完整正确的结果，绝不能被悄悄换成"还没准备好"的占位值。
+# 因此这里新增的都是独立的探测/预热函数，只有 UI 渲染路径会用到"未就绪就跳过"
+# 这条分支，具体在 ui/retrieval_components.render_graph_relations。
+_kg_warm_lock = threading.Lock()
+_kg_warm_started_for_mtime: int | None = None
+
+
+def knowledge_graph_cache_is_warm(catalog_mtime_ns: int) -> bool:
+    """只读探测磁盘缓存是否已对当前目录 mtime 就绪，不触发任何构建。"""
+    return _read_knowledge_graph_cache(catalog_mtime_ns) is not None
+
+
+def warm_knowledge_graph_cache_async(catalog_mtime_ns: int) -> None:
+    """后台线程预热磁盘缓存，立即返回，不等待构建完成。
+
+    用锁 + "已为这个 mtime 启动过"的记录防止重复构建：Streamlit 每次用户
+    交互都会重跑 app.py，没有这层保护，每次重跑都会尝试再起一个后台线程。
+    """
+    global _kg_warm_started_for_mtime
+    with _kg_warm_lock:
+        if _kg_warm_started_for_mtime == catalog_mtime_ns:
+            return
+        _kg_warm_started_for_mtime = catalog_mtime_ns
+        if knowledge_graph_cache_is_warm(catalog_mtime_ns):
+            return
+
+        def _build() -> None:
+            try:
+                _cached_knowledge_graph(catalog_mtime_ns)
+            except Exception:
+                logger.exception("知识图谱后台预热构建失败")
+
+        threading.Thread(target=_build, name="kg-cache-warm", daemon=True).start()
+
+
+def ensure_knowledge_graph_ready() -> bool:
+    """磁盘缓存就绪返回 True；未就绪时顺带触发后台预热并返回 False。
+
+    调用方在 False 时不应该再调用 expand_part_relations——那会退回同步
+    构建，等于没做这个优化。应该展示一个"构建中，稍后刷新"的提示。
+    """
+    from machining_unified.observability.metrics import record_cache_event
+
+    catalog_mtime_ns = CAD_CATALOG_PATH.stat().st_mtime_ns if CAD_CATALOG_PATH.is_file() else 0
+    warm = knowledge_graph_cache_is_warm(catalog_mtime_ns)
+    record_cache_event("knowledge_graph", hit=warm)
+    if warm:
+        return True
+    warm_knowledge_graph_cache_async(catalog_mtime_ns)
+    return False
 
 
 def expand_part_relations(part_id: str) -> dict[str, list[dict[str, str]]]:

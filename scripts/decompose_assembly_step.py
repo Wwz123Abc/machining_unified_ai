@@ -52,6 +52,13 @@ logger = configure_logging()
 OUTPUT_ROOT = CAD_SAMPLES_DIR / "assemblies"
 STEP_SUFFIXES = {".step", ".stp"}
 
+# 拆解规则版本号。改动图号推导（own_name/derive_part_id）、去重指纹
+# （shape_fingerprint）或外购件识别（VENDOR_PATTERN）任一条规则时必须递增，
+# 否则台账数字（如 508 这个目录条数）在换机器/换时间重跑后无法归因到
+# "用的是哪版规则"。见 CLAUDE.md 第 11 节"上游规则一旦改动，508 这个数字会
+# 静默漂移"。
+DECOMPOSITION_RULE_VERSION = 1
+
 # Part-21 字符串字面量：单引号包裹，内部 '' 表示一个字面单引号。
 STEP_STRING = re.compile(rb"'((?:[^']|'')*)'")
 
@@ -482,6 +489,7 @@ def decompose(sources: list[Path], *, dry_run: bool) -> dict[str, Any]:
 
     records = sorted(registry.values(), key=lambda item: item.part_id)
     return {
+        "rule_version": DECOMPOSITION_RULE_VERSION,
         "source_count": len(sources),
         "unique_parts": len(records),
         "skipped_empty_leaves": skipped_empty,

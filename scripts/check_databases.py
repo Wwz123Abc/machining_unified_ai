@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from machining_unified.config.paths import (  # noqa: E402
     CAD_CATALOG_PATH,
+    DECOMPOSED_PARTS_PATH,
     MULTIMODAL_MANIFEST_PATH,
     PART_MANIFEST_PATH,
     PROJECT_ROOT,
@@ -31,7 +32,7 @@ def load_json(path: Path, expected_type: type) -> Any:
     return value
 
 
-def check_catalog() -> tuple[int, list[str]]:
+def check_catalog() -> tuple[int, list[str], str | None]:
     records = load_json(CAD_CATALOG_PATH, list)
     errors: list[str] = []
     part_ids = [str(record.get("part_id", "")) for record in records]
@@ -44,7 +45,33 @@ def check_catalog() -> tuple[int, list[str]]:
         source_file = record.get("source_file")
         if not source_file or not (PROJECT_ROOT / str(source_file)).is_file():
             errors.append(f"CAD source is missing: {source_file!r}")
-    return len(records), errors
+
+    # 只读探测：schema_version 缺失是老记录的正常状态（迁移前写入的），
+    # 不阻断门禁，只是提示可以跑 scripts/migrate_catalog_schema.py 补齐。
+    versioned = sum(1 for record in records if record.get("schema_version") is not None)
+    version_note = None
+    if records and versioned < len(records):
+        version_note = f"schema_version coverage: {versioned}/{len(records)} (run scripts/migrate_catalog_schema.py to backfill)"
+
+    updated_at_count = sum(1 for record in records if record.get("updated_at"))
+    volume_count = sum(1 for record in records if record.get("features", {}).get("volume_mm3") is not None)
+    if records and (updated_at_count < len(records) or volume_count < len(records)):
+        version_note = (version_note + " | " if version_note else "") + (
+            f"updated_at coverage: {updated_at_count}/{len(records)}, "
+            f"volume_mm3 coverage: {volume_count}/{len(records)} "
+            "(run scripts/backfill_volume_and_timestamp.py to backfill)"
+        )
+
+    # imported_at/imported_by 覆盖率一定相等（同一次迁移/构建一起补齐）；
+    # assembly_of 天然不是 100%——没被拆解过的教学/单模型本来就没有来源装配，
+    # 不计入覆盖率缺口，只统计前两个字段。
+    lineage_count = sum(1 for record in records if record.get("imported_at") and record.get("imported_by"))
+    if records and lineage_count < len(records):
+        version_note = (version_note + " | " if version_note else "") + (
+            f"lineage (imported_at/imported_by) coverage: {lineage_count}/{len(records)} "
+            "(run scripts/migrate_catalog_schema.py to backfill)"
+        )
+    return len(records), errors, version_note
 
 
 def check_manifests(catalog_count: int) -> list[str]:
@@ -90,8 +117,27 @@ def check_vector_stores(catalog_count: int) -> tuple[dict[str, int], list[str]]:
     return counts, errors
 
 
+def check_decomposed_ledger() -> str | None:
+    """装配拆解台账的规则版本号只读探测。
+
+    没有台账（成套资料包/单零件部署）是正常状态，不产生任何输出。
+    台账存在但缺这个字段，是"旧版脚本写的历史台账"，也是正常状态——
+    不能因为历史数据没有这个字段就让门禁失败，只在下次真跑一次
+    decompose_assembly_step.py 时才会带上。返回一条提示信息（非错误），
+    ``None`` 表示无话可说。
+    """
+
+    if not DECOMPOSED_PARTS_PATH.exists():
+        return None
+    payload = load_json(DECOMPOSED_PARTS_PATH, dict)
+    version = payload.get("rule_version")
+    if version is None:
+        return "decomposed_parts ledger has no rule_version yet (written by an older script run; re-run decompose_assembly_step.py to stamp it)"
+    return f"decomposed_parts ledger rule_version: {version}"
+
+
 def main() -> int:
-    catalog_count, errors = check_catalog()
+    catalog_count, errors, version_note = check_catalog()
     errors.extend(check_manifests(catalog_count))
     counts, vector_errors = check_vector_stores(catalog_count)
     errors.extend(vector_errors)
@@ -100,6 +146,11 @@ def main() -> int:
     for spec in VECTOR_STORES:
         count = counts.get(spec.key)
         print(f"{spec.key}: {count if count is not None else 'ERROR'}")
+    if version_note:
+        print(version_note)
+    ledger_note = check_decomposed_ledger()
+    if ledger_note:
+        print(ledger_note)
 
     if errors:
         print("\nIntegrity check failed:")

@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+from datetime import datetime, timezone
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from machining_unified.config.paths import (
     ASSEMBLY_PACKAGES_DIR,
     DECOMPOSED_PARTS_PATH,
+    PART_CLASSIFICATION_OVERRIDES_PATH,
     PART_MANIFEST_PATH,
 )
 from machining_unified.knowledge.part_ids import normalized_part_id
+
+# 与 knowledge/engineering.py 的 FAMILY_LABELS 键集合保持一致——人工复核只能
+# 改成几何分类体系里已知的族，不能凭空写入一个下游代码不认识的标签。
+KNOWN_PART_FAMILIES = ("shaft", "sleeve", "plate", "housing", "complex", "general")
 
 
 # BOM 用这些占位符表示“本栏不适用”，不能当作已确认的材料或表面处理。
@@ -27,6 +36,64 @@ def load_part_manifest() -> list[dict]:
 
 def find_part_manifest(part_id: str) -> dict | None:
     return next((item for item in load_part_manifest() if item["part_id"] == part_id), None)
+
+
+@lru_cache(maxsize=1)
+def load_part_family_overrides() -> dict[str, dict[str, Any]]:
+    """人工复核覆盖的零件族标签（工业化计划 L2），按 part_id 索引。
+
+    独立于 ``cad_models.json`` 落盘，不污染目录的几何提取结果——这份覆盖表
+    只表达"人工确认几何分类错了，应该是哪一族"，不改变任何几何特征本身。
+    没有覆盖表是正常状态（还没有人工复核过任何记录），返回空字典。
+    """
+
+    if not PART_CLASSIFICATION_OVERRIDES_PATH.exists():
+        return {}
+    payload = json.loads(PART_CLASSIFICATION_OVERRIDES_PATH.read_text(encoding="utf-8"))
+    return {str(item["part_id"]): item for item in payload}
+
+
+def resolve_part_family_override(part_id: str) -> str | None:
+    """覆盖优先级 > 几何分类：有人工复核记录时返回覆盖值，否则返回 None
+    交由调用方回退到 ``classify_part_family`` 的几何规则结果。"""
+
+    entry = load_part_family_overrides().get(str(part_id))
+    return entry.get("part_family") if entry else None
+
+
+def set_part_family_override(part_id: str, part_family: str, updated_by: str) -> None:
+    """写入/更新一条人工复核覆盖记录，原子落盘。
+
+    只允许写入 ``KNOWN_PART_FAMILIES`` 里的族代码——面板上的下拉框本来就只
+    提供这几个选项，这里的校验防的是脚本化调用绕过面板直接传入垃圾值。
+    """
+
+    if part_family not in KNOWN_PART_FAMILIES:
+        raise ValueError(f"未知的零件族代码：{part_family!r}，只能是 {KNOWN_PART_FAMILIES} 之一")
+
+    overrides = dict(load_part_family_overrides())
+    overrides[str(part_id)] = {
+        "part_id": str(part_id),
+        "part_family": part_family,
+        "updated_by": updated_by,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+    PART_CLASSIFICATION_OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(suffix=".json", dir=PART_CLASSIFICATION_OVERRIDES_PATH.parent)
+    os.close(descriptor)
+    temporary_path = Path(temporary)
+    try:
+        temporary_path.write_text(
+            json.dumps(list(overrides.values()), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        temporary_path.replace(PART_CLASSIFICATION_OVERRIDES_PATH)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)
+        raise
+    # 写入后立刻让内存缓存失效，同一进程内下一次读取能看到刚写的覆盖——
+    # Streamlit 面板改完分类马上就要在同一次会话里看到生效，不能等进程重启。
+    load_part_family_overrides.cache_clear()
 
 
 @lru_cache(maxsize=1)
@@ -73,6 +140,23 @@ def assemblies_using_part(part_id: str) -> list[str]:
     origin = str(entry.get("origin_assembly", ""))
     shared = [str(name) for name in entry.get("also_used_in", [])]
     return [name for name in dict.fromkeys([origin, *shared]) if name]
+
+
+@lru_cache(maxsize=1)
+def decomposed_parts_rule_version() -> int | None:
+    """台账用的拆解规则版本号。
+
+    ``load_decomposed_parts()`` 按 part_id 重建索引，会丢弃台账顶层字段，
+    因此这个字段需要单独读取原始 JSON，而不是从它的返回值里拿。
+    没有台账、或台账是旧版脚本写的（还没有这个字段）时返回 None——
+    这是历史数据的正常状态，不是错误。
+    """
+
+    if not DECOMPOSED_PARTS_PATH.exists():
+        return None
+    payload = json.loads(DECOMPOSED_PARTS_PATH.read_text(encoding="utf-8"))
+    version = payload.get("rule_version")
+    return int(version) if isinstance(version, int) else None
 
 
 def _usable(value: Any) -> bool:

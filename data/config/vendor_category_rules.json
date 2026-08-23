@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "categories": {
+    "fastener": "紧固件",
+    "bearing": "轴承",
+    "linear_guide": "直线导轨/滑块",
+    "timing_belt": "同步带/带轮",
+    "screw_nut": "丝杆/螺母",
+    "pneumatic": "气动元件"
+  },
+  "rules": [
+    {
+      "category": "fastener",
+      "pattern": "^(GB[-/ ]?T?\\s?\\d|JIS[-/ ]?B\\s?\\d|DIN\\s?\\d|ISO\\s?\\d)",
+      "note": "国标/日标/德标/国际标准紧固件代号前缀（如 GB-T70.1、JIS-B1174）"
+    },
+    {
+      "category": "bearing",
+      "pattern": "SKF[-\\s]?6\\d{3}",
+      "note": "SKF 62xx 深沟球轴承系列型号"
+    },
+    {
+      "category": "bearing",
+      "pattern": "ZZ$",
+      "note": "型号以 ZZ 结尾——双面防尘盖轴承的通用后缀标记"
+    },
+    {
+      "category": "linear_guide",
+      "pattern": "\\bMGN\\d",
+      "note": "Hiwin MGN 系列微型直线导轨滑块型号前缀"
+    },
+    {
+      "category": "linear_guide",
+      "pattern": "滑块",
+      "note": "型号名称本身写出滑块字样"
+    },
+    {
+      "category": "timing_belt",
+      "pattern": "\\b(ELATECH|HABASIT)\\b",
+      "note": "ELATECH/HABASIT 为同步带专业品牌（不限定品牌名必须在开头——见过带\"复件\"前缀的重复件命名）"
+    },
+    {
+      "category": "screw_nut",
+      "pattern": "丝杆|螺母",
+      "note": "型号名称本身写出丝杆/螺母字样"
+    },
+    {
+      "category": "pneumatic",
+      "pattern": "^SMC\\b",
+      "note": "SMC 为气动元件主要品牌"
+    }
+  ]
+}

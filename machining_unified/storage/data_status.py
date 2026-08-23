@@ -16,7 +16,12 @@ from machining_unified.config.paths import (
     DECOMPOSED_PARTS_PATH,
     MULTIMODAL_MANIFEST_PATH,
 )
-from machining_unified.knowledge.manifests import assemblies_using_part, load_decomposed_parts
+from machining_unified.knowledge.manifests import (
+    assemblies_using_part,
+    decomposed_parts_rule_version,
+    load_decomposed_parts,
+)
+from machining_unified.knowledge.vendor_classification import classify_vendor_part
 from machining_unified.storage.database_registry import VECTOR_STORES
 
 FAMILY_LABELS = {
@@ -65,9 +70,9 @@ def _ledger_summary() -> dict[str, Any]:
         "parts": len(ledger),
         "shared": shared,
         "mtime": _fmt(DECOMPOSED_PARTS_PATH),
-        # 拆解规则版本号目前没有随台账落盘（CLAUDE.md 的"必须随台账落盘"是二期
-        # 待补的写入期改动），如实显示"未记录"而不是编造一个假值。
-        "rule_version": None,
+        # 当前台账是旧版脚本写的，还没有这个字段，会如实显示"未记录"而不是
+        # 编造一个假值；下次跑 decompose_assembly_step.py 会自动带上。
+        "rule_version": decomposed_parts_rule_version(),
     }
 
 
@@ -116,6 +121,7 @@ def collect_data_status() -> dict[str, Any]:
 def catalog_rows() -> list[dict[str, Any]]:
     """供目录浏览表格：一行一个模型，字段全部来自目录 JSON + 台账（只读）。"""
 
+    ledger = load_decomposed_parts()
     rows = []
     for record in load_cad_catalog():
         features = record.get("features", {})
@@ -126,20 +132,36 @@ def catalog_rows() -> list[dict[str, Any]]:
             if bbox.get(key) is not None
         )
         part_id = str(record.get("part_id", ""))
+        # 拆解台账才有装配归属/外购件标注；没被拆解过的教学/单模型记录
+        # 台账里没有条目，两个字段都保持 None/False，是正常状态不是缺陷
+        # （台账覆盖率见 CLAUDE.md 第 8 节，"部分零件无台账条目"是预期分布）。
+        ledger_entry = ledger.get(part_id, {})
         rows.append(
             {
                 "part_id": part_id,
                 "file_name": record.get("file_name", ""),
                 "family": FAMILY_LABELS.get(record.get("part_family"), record.get("part_family", "")),
+                "family_code": record.get("part_family", ""),
                 "source_type": record.get("source_type", ""),
                 "group": str(record.get("model_group_id", "")),
                 "dims": dims or "未提取",
+                "bbox_x_mm": bbox.get("length_x_mm"),
+                "bbox_y_mm": bbox.get("length_y_mm"),
+                "bbox_z_mm": bbox.get("length_z_mm"),
                 "faces": features.get("face_count"),
                 "has_design": any(
                     value not in (None, "", []) for value in record.get("design_metadata", {}).values()
                 ),
                 "source_file": record.get("source_file", ""),
                 "shared": assemblies_using_part(part_id),
+                "origin_assembly": ledger_entry.get("origin_assembly"),
+                "is_vendor_part": bool(ledger_entry.get("is_vendor_part", False)),
+                # 外购件二级类别（L4）：只对已标记外购件的记录按型号/品牌特征匹配，
+                # 非外购件恒为 None——不是"通用"，是"这个维度对设计件不适用"。
+                "vendor_category": (
+                    classify_vendor_part(part_id) if ledger_entry.get("is_vendor_part") else None
+                ),
+                "updated_at": str(record.get("updated_at") or "")[:10] or "未记录",
             }
         )
     return rows

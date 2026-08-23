@@ -6,34 +6,7 @@ from typing import Any
 import streamlit as st
 
 
-def render_sidebar() -> None:
-    """渲染统一工作台的系统状态侧栏。"""
-
-    # with 代码块内的所有组件都会被放入 Streamlit 侧栏。
-    with st.sidebar:
-        st.markdown(
-            """
-            <div class="side-brand">
-              <div class="side-kicker">MACHINING INTELLIGENCE</div>
-              <div class="side-title">工艺智核</div>
-              <div class="side-line"></div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.badge("知识库在线", icon=":material/radio_button_checked:", color="green")
-        st.caption("CAD 检索 · 多模态召回")
-        st.space("medium")
-        st.markdown("##### 使用提示")
-        st.caption("几何、语义与视觉三路结果相互独立，均保留来源和证据类型。")
-        st.space("medium")
-        st.warning(
-            "几何候选、检索排序和装配推断在生产使用前均须由工程师复核。",
-            icon=":material/engineering:",
-        )
-
-
-def render_model_search_workbench() -> tuple[bool, str, str, Any, Any]:
+def render_model_search_workbench() -> tuple[bool, str, str, Any, Any, bool, bool]:
     """渲染统一模型检索入口并返回已批量提交的查询参数。"""
 
     with st.container(key="command_deck", gap=None):
@@ -80,6 +53,8 @@ def render_model_search_workbench() -> tuple[bool, str, str, Any, Any]:
             ) or "STEP 模型"
             query_text = ""
             uploaded_file = None
+            nl_enabled = False
+            rerank_enabled = False
             with st.form(f"model_search_{query_mode}", border=False):
                 if query_mode == "STEP 模型":
                     uploaded_file = st.file_uploader(
@@ -92,7 +67,18 @@ def render_model_search_workbench() -> tuple[bool, str, str, Any, Any]:
                         "描述要查找的零件",
                         height=130,
                         key="model_text_query",
-                        placeholder="例如：细长轴类零件，包含多级圆柱面和端面，用于旋转支承……",
+                        placeholder="例如：带法兰的轴承座，45钢材质……",
+                    )
+                    nl_enabled = st.checkbox(
+                        "自然语言理解（LLM 翻译图号/类别/材料，未配置 Key 时自动退回普通检索）",
+                        value=False,
+                        key="model_nl_enabled",
+                    )
+                    rerank_enabled = st.checkbox(
+                        "LLM 重排与追问（对候选重新排序并给出理由；信息不足时会反问，"
+                        "未配置 Key 时自动退回原始排序）",
+                        value=False,
+                        key="model_rerank_enabled",
                     )
                 else:
                     uploaded_file = st.file_uploader(
@@ -116,4 +102,4 @@ def render_model_search_workbench() -> tuple[bool, str, str, Any, Any]:
             """,
             unsafe_allow_html=True,
         )
-    return submitted, query_mode, query_text, uploaded_file, progress_slot
+    return submitted, query_mode, query_text, uploaded_file, progress_slot, nl_enabled, rerank_enabled

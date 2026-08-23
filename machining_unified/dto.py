@@ -39,6 +39,10 @@ class GeometryHit:
     model_group_type: str
     component_count: int
     search_text: str
+    # 体积来自 OCP 实测（BRepGProp），文本降级路径或尚未回填的旧记录为 None；
+    # updated_at 是目录构建/迁移时间，不是零件本身的设计变更时间。
+    volume_mm3: float | None = None
+    updated_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,9 +93,16 @@ class HybridHit:
 
 @dataclass(frozen=True)
 class StepSearchResult:
-    """STEP 查询：几何与语义两路结果互相独立，分数不合并。"""
+    """STEP 查询：identity（几何一致）、geometry（加权相似）、semantic 三路结果互相独立，分数不合并。
+
+    ``identical``（工业化计划 I1）只含强指纹全等的候选，score 恒为 1.0 且
+    含义是"指纹全等"而不是"特征很像"；``geometry`` 是原有的加权相似分区，
+    已排除掉出现在 ``identical`` 里的候选，避免同一条记录在两个分区里
+    重复出现、让用户不知道该信哪个分数。
+    """
 
     query: dict[str, Any]
+    identical: tuple[GeometryHit, ...]
     geometry: tuple[GeometryHit, ...]
     semantic: tuple[SemanticHit, ...]
 

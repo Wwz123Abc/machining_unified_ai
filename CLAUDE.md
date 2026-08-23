@@ -192,6 +192,17 @@ data/
 - `multimodal` 使用 512 维 CLIP 表征，且只在图片检索内部使用，从不与 BGE/几何分数比较；
 - STEP 几何相似度是代码计算的可解释加权分数，也不能伪装成向量相似度。
 
+**数据库的单一管理入口（2026-08-18 确认）**：不是把两套向量库合成一个 collection（上面已解释为什么不能合并），
+而是三个既有工具已经构成事实上的单一入口——`scripts/backup_data.py backup` 一次性打包目录/台账/清单 JSON
++ 两套 Chroma 向量库，`scripts/health_check.py` 一次性检查目录+两库可读且数量一致，数据状态面板一次性展示。
+`data/catalogs/cad_models.json` 主目录同样不入库——schema 迁移、数据血缘、缓存键、原子重建机制全部建立在
+"目录是文件"这个前提上，改成数据库表是更大的架构改动，不在本次范围。
+
+**清理记录**：企业资料问答工作区移除时遗留的孤儿数据——`data/vector_stores/enterprise`（3.8MB 无引用向量库）、
+`data/runtime/chat_history.json`（企业问答聊天历史）——已于 2026-08-18 清理（清理前已用 `backup_data.py`
+备份并验证可还原）。`scripts/migrate_data_layout.py` 里对应的历史路径映射保留但已失效（脚本仍可运行，
+不会因为映射目标不存在而报错），它是一次性迁移工具，不再需要对应它更新。
+
 ## 7. 本地运行
 
 当前项目使用 Python 3.12，已存在独立 `.venv`。
@@ -367,7 +378,7 @@ flowchart LR
 | 修改 STEP 几何特征 | `machining_unified/cad/extraction.py`，随后重建相关索引 |
 | 调整任何检索打分权重 | `data/config/retrieval_params.json`（**不要改源码**；全部是查询期权重，改完刷新页面即可） |
 | 切换"找形状像的" / "找同尺寸替换件" | `data/config/retrieval_params.json` 的 `size_proximity.enabled` |
-| 调整结果断崖截断的比例（当前 70%） | `machining_unified/services/model_search.py` 的 `_CLIFF_RATIO`（目前是源码常量，不在外置配置里——调整前先想清楚是否要三个分支统一改，还是要拆成分支各自可调） |
+| 调整结果断崖截断的比例（当前 70%） | `data/config/retrieval_params.json` 的 `result_display.cliff_ratio`（2026-08-17 从源码常量外置化，工业化计划 M4；三个分支——几何/混合/视觉——仍共用同一个值，拆成分支各自可调是尚未做的后续项） |
 | 增删相似度比较维度 | `machining_unified/config/retrieval_params.py` 加字段，再在对应模块接线 |
 | 修改 CAD 文本 RAG | `machining_unified/retrieval/cad_rag.py` |
 | 修改 BM25、类别路由或知识图谱 | `machining_unified/knowledge/engineering.py` |

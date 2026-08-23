@@ -139,7 +139,7 @@ def test_step_upload_flow() -> None:
     rendered = " ".join(element.value for element in at.markdown)
     # 查询模型现在是几何结果网格里的首个卡片，与候选同尺寸并排。
     check("重跑后仍渲染出查询模型卡片", "查询模型" in rendered)
-    check("查询模型与几何候选同处一个结果区", "结构化几何相似结果" in rendered)
+    check("查询模型与几何候选同处一个结果区", "检索结果" in rendered)
 
 
 def test_image_upload_flow() -> None:

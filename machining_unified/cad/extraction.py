@@ -63,6 +63,19 @@ def _count_subshapes(shape: Any, shape_type: Any) -> int:
     return count
 
 
+def compute_volume_mm3(shape: Any) -> float | None:
+    """OCP 实测体积（立方毫米）。非流形/有缝隙的病态几何仍可能得到一个数值，
+    只在体积为正时采信，避免把噪声数字当成事实展示给用户。"""
+
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    raw_volume = props.Mass()
+    return round(raw_volume, 4) if raw_volume > 0 else None
+
+
 def _extract_with_ocp(step_path: Path) -> dict[str, Any]:
     """用 OCP 读取 STEP 并提取包围盒、拓扑数量和基础曲面类型。"""
 
@@ -103,6 +116,8 @@ def _extract_with_ocp(step_path: Path) -> dict[str, Any]:
         "length_z_mm": round(zmax - zmin, 4),
     }
 
+    volume_mm3 = compute_volume_mm3(shape)
+
     face_count = _count_subshapes(shape, TopAbs_FACE)
     surface_types = {"cylinder": 0, "plane": 0, "other": 0}
     cylindrical_radii_mm: list[float] = []
@@ -134,6 +149,7 @@ def _extract_with_ocp(step_path: Path) -> dict[str, Any]:
         "edge_count": _count_subshapes(shape, TopAbs_EDGE),
         "vertex_count": _count_subshapes(shape, TopAbs_VERTEX),
         "bounding_box": bbox,
+        "volume_mm3": volume_mm3,
         "surface_types": surface_types,
         "cylindrical_radii_mm": sorted(set(cylindrical_radii_mm)),
         "cylindrical_interfaces": cylindrical_interfaces,
@@ -150,7 +166,7 @@ def _extract_step_text_summary(step_path: Path) -> dict[str, Any]:
         entity: len(re.findall(rf"\b{entity}\s*\(", text, flags=re.IGNORECASE))
         for entity in ("MANIFOLD_SOLID_BREP", "ADVANCED_FACE", "CIRCLE", "CYLINDRICAL_SURFACE", "PLANE")
     }
-    return {"parser": "STEP-text-fallback", "units": None, "solid_count": entity_counts["MANIFOLD_SOLID_BREP"], "face_count": entity_counts["ADVANCED_FACE"], "edge_count": None, "vertex_count": None, "bounding_box": None, "surface_types": {"cylinder": entity_counts["CYLINDRICAL_SURFACE"], "plane": entity_counts["PLANE"], "other": None}, "cylindrical_radii_mm": [], "step_entity_counts": entity_counts, "geometry_confidence": "low", "warnings": ["OCP unavailable or parsing failed; this is a text-only STEP summary."]}
+    return {"parser": "STEP-text-fallback", "units": None, "solid_count": entity_counts["MANIFOLD_SOLID_BREP"], "face_count": entity_counts["ADVANCED_FACE"], "edge_count": None, "vertex_count": None, "bounding_box": None, "volume_mm3": None, "surface_types": {"cylinder": entity_counts["CYLINDRICAL_SURFACE"], "plane": entity_counts["PLANE"], "other": None}, "cylindrical_radii_mm": [], "step_entity_counts": entity_counts, "geometry_confidence": "low", "warnings": ["OCP unavailable or parsing failed; this is a text-only STEP summary."]}
 
 
 def _extract_xcaf_assembly_metadata(step_path: Path) -> dict[str, Any]:

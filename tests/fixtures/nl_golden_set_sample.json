@@ -1,0 +1,40 @@
+{
+  "queries": [
+    {
+      "query": "TEACH-CAD-001",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "part_id",
+      "negative_part_ids": ["TEACH-CAD-002", "TEACH-CAD-003"]
+    },
+    {
+      "query": "45钢的轴类零件",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "material",
+      "negative_part_ids": []
+    },
+    {
+      "query": "304不锈钢薄壁套筒",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "material",
+      "negative_part_ids": []
+    },
+    {
+      "query": "细长轴类零件，包含多级圆柱面和端面，用于旋转支承",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "shape",
+      "negative_part_ids": []
+    },
+    {
+      "query": "带轴承孔的箱体，用于容纳旋转组件",
+      "expected_part_ids": ["TEACH-CAD-003"],
+      "query_type": "function",
+      "negative_part_ids": []
+    },
+    {
+      "query": "薄壁套筒类零件",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "category",
+      "negative_part_ids": []
+    }
+  ]
+}

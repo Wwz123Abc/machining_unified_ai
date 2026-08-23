@@ -33,5 +33,8 @@
     "enabled": false,
     "weight": 0.15,
     "mode": "volume_ratio"
+  },
+  "result_display": {
+    "cliff_ratio": 0.7
   }
 }
