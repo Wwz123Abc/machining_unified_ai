@@ -117,9 +117,17 @@ def test_search_step() -> None:
         )
     check("状态码 200", response.status_code == 200, str(response.status_code))
     body = response.json()
+    # 上传的是 TEACH-CAD-001 自身的源文件，指纹全等 + 网格验证通过，
+    # 应当落在 identical 区（分数恒 1.0），并因此被 geometry 区的
+    # exclude_part_ids 排除——这不是缺陷，是 I1/I2 身份检索的设计本身
+    # （见 services/model_search.py 的 search_by_step）。此前这里错误地
+    # 断言 geometry[0] 是自己，实际上 geometry[0] 本就该是另一个不同但
+    # 相似的零件；已改为断言 identical 区命中自身。
+    check("身份区非空", len(body["identical"]) > 0, str(body["identical"]))
+    check("自检索命中身份区且分数为 1.0", body["identical"][0]["part_id"] == "TEACH-CAD-001" and body["identical"][0]["score"] == 1.0, str(body["identical"][0]))
+    check("携带真实体积（非占位符）", body["identical"][0]["volume_mm3"] is not None and body["identical"][0]["volume_mm3"] > 0)
     check("几何结果非空", len(body["geometry"]) > 0)
-    check("自检索命中排第一", body["geometry"][0]["part_id"] == "TEACH-CAD-001", str(body["geometry"][0]))
-    check("携带真实体积（非占位符）", body["geometry"][0]["volume_mm3"] is not None and body["geometry"][0]["volume_mm3"] > 0)
+    check("几何区不与身份区重复自身", all(hit["part_id"] != "TEACH-CAD-001" for hit in body["geometry"]), str(body["geometry"]))
 
 
 def test_search_image_async_job() -> None:
