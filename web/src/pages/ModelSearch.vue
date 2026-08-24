@@ -29,10 +29,12 @@ const statusLabel = ref<string | null>(null);
 const clarificationAnswer = ref("");
 const clarificationLoading = ref(false);
 
+// 图片检索暂时隐藏（用户要求，2026-08-23）：只是不在入口露出，
+// searchImage/VisualResultCard 等底层实现原样保留，随时可以把这一行
+// 加回来恢复入口，不需要重新实现。
 const modeOptions: { label: string; value: QueryMode }[] = [
   { label: "文字描述", value: "text" },
   { label: "STEP 模型", value: "step" },
-  { label: "零件图片", value: "image" },
 ];
 
 function onStepFileChange(file: UploadFile) {
