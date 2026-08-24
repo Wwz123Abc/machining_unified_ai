@@ -17,7 +17,10 @@ import VisualResultCard from "@/components/results/VisualResultCard.vue";
 const store = useModelSearchStore();
 
 const queryText = ref("");
-const nlEnabled = ref(false);
+// 自然语言理解常开、界面不露开关（用户要求，2026-08-24）：不是删掉功能，
+// 只是不再让用户自己决定开不开——nlEnabled 恒为 true，接口调用方式不变，
+// 需要关闭时把这行改回 ref(false) 并把下面的复选框加回模板即可。
+const nlEnabled = ref(true);
 const rerankEnabled = ref(false);
 const stepUploadRef = ref<UploadInstance>();
 const imageUploadRef = ref<UploadInstance>();
@@ -203,8 +206,7 @@ const nlRecognizedCaption = computed(() => {
         </el-form-item>
 
         <el-form-item v-if="store.mode === 'text'">
-          <el-checkbox v-model="nlEnabled">自然语言理解（图号/类别/材料翻译）</el-checkbox>
-          <el-checkbox v-model="rerankEnabled" style="margin-left: 24px">LLM 重排（可能触发追问）</el-checkbox>
+          <el-checkbox v-model="rerankEnabled">LLM 重排（可能触发追问）</el-checkbox>
         </el-form-item>
 
         <el-form-item>
