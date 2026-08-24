@@ -1,0 +1,162 @@
+/* 工业风深色主题：把旧版 .streamlit/config.toml + assets/industrial.css 的
+   核心配色（背景 #050B10、面板 #0C1B27、青色主色 #0FA4D4、IBM Plex Sans +
+   JetBrains Mono）搬到 Element Plus 的设计令牌上——不逐像素克隆旧版那套
+   CNC 控制台特效（背景大图、扫描网格、发光描边动画），这些是为单页
+   Streamlit 表单量身定制的，直接套进侧栏+多页路由的 Element Plus 结构
+   会不伦不类；这里只继承"深色+青色主调+工业感排版"这个视觉方向。 */
+
+:root {
+  /* 基础配色令牌 */
+  --ind-bg: #050b10;
+  --ind-bg-panel: #0c1b27;
+  --ind-bg-elevated: #102534;
+  --ind-border: #294d61;
+  --ind-text: #eaf8ff;
+  --ind-text-regular: #cfe9f2;
+  --ind-text-secondary: #83b9c9;
+  --ind-text-placeholder: #5a7d8c;
+  --ind-accent: #0fa4d4;
+  --ind-accent-bright: #42d7ff;
+  --ind-link: #6cddff;
+
+  /* IBM Plex Sans 不含中文字形，绝大多数界面文字是中文——拉丁字符走
+     IBM Plex Sans，中文字符自然回退到系统黑体，不会出现方框缺字。 */
+  --el-font-family: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
+
+  /* 主色 + 派生色阶（Element Plus 组件按这套变量算 hover/active/disabled 态） */
+  --el-color-primary: var(--ind-accent);
+  --el-color-primary-light-3: color-mix(in srgb, var(--ind-accent) 70%, white);
+  --el-color-primary-light-5: color-mix(in srgb, var(--ind-accent) 50%, white);
+  --el-color-primary-light-7: color-mix(in srgb, var(--ind-accent) 30%, var(--ind-bg));
+  --el-color-primary-light-8: color-mix(in srgb, var(--ind-accent) 20%, var(--ind-bg));
+  --el-color-primary-light-9: color-mix(in srgb, var(--ind-accent) 12%, var(--ind-bg));
+  --el-color-primary-dark-2: color-mix(in srgb, var(--ind-accent) 80%, black);
+
+  /* 背景层级 */
+  --el-bg-color: var(--ind-bg-panel);
+  --el-bg-color-page: var(--ind-bg);
+  --el-bg-color-overlay: var(--ind-bg-panel);
+
+  /* 文字层级 */
+  --el-text-color-primary: var(--ind-text);
+  --el-text-color-regular: var(--ind-text-regular);
+  --el-text-color-secondary: var(--ind-text-secondary);
+  --el-text-color-placeholder: var(--ind-text-placeholder);
+  --el-text-color-disabled: color-mix(in srgb, var(--ind-text-secondary) 40%, var(--ind-bg));
+
+  /* 边框层级 */
+  --el-border-color: var(--ind-border);
+  --el-border-color-light: color-mix(in srgb, var(--ind-border) 70%, var(--ind-bg));
+  --el-border-color-lighter: color-mix(in srgb, var(--ind-border) 50%, var(--ind-bg));
+  --el-border-color-extra-light: color-mix(in srgb, var(--ind-border) 30%, var(--ind-bg));
+  --el-border-color-dark: color-mix(in srgb, var(--ind-border) 120%, black);
+  --el-border-color-darker: color-mix(in srgb, var(--ind-border) 140%, black);
+
+  /* 填充层级（输入框、hover 底色等） */
+  --el-fill-color: var(--ind-bg-elevated);
+  --el-fill-color-light: color-mix(in srgb, var(--ind-bg-elevated) 70%, var(--ind-bg));
+  --el-fill-color-lighter: color-mix(in srgb, var(--ind-bg-elevated) 50%, var(--ind-bg));
+  --el-fill-color-extra-light: color-mix(in srgb, var(--ind-bg-elevated) 30%, var(--ind-bg));
+  --el-fill-color-dark: color-mix(in srgb, var(--ind-bg-elevated) 120%, white);
+  --el-fill-color-darker: color-mix(in srgb, var(--ind-bg-elevated) 140%, white);
+  --el-fill-color-blank: var(--ind-bg-panel);
+
+  --el-mask-color: rgba(5, 11, 16, 0.75);
+  --el-mask-color-extra-light: rgba(5, 11, 16, 0.4);
+
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--ind-bg);
+  color: var(--ind-text);
+  font-family: var(--el-font-family);
+}
+
+a {
+  color: var(--ind-link);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* 技术数据（图号、来源路径、分数）用等宽字体——对齐旧版 codeFont 的
+   JetBrains Mono，数字/路径这类内容用等宽更容易对齐、扫视。 */
+.result-card__caption,
+.results-section__caption,
+.workbench__hint,
+.kg-relations {
+  font-family: "JetBrains Mono", "Consolas", monospace;
+}
+
+/* 侧栏：深色渐变 + 青色品牌线，对应旧版 side-brand/side-title/side-line */
+.app-sidebar {
+  background: linear-gradient(180deg, rgba(5, 13, 20, 0.98), rgba(8, 24, 35, 0.96));
+  border-right: 1px solid rgba(75, 180, 225, 0.22) !important;
+}
+.app-sidebar__brand {
+  padding: 20px 18px 14px;
+}
+.app-sidebar__kicker {
+  color: var(--ind-accent-bright);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.app-sidebar__title {
+  margin-top: 6px;
+  color: var(--ind-text);
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.app-sidebar__line {
+  height: 1px;
+  margin: 14px 0 4px;
+  background: linear-gradient(90deg, var(--ind-accent-bright), transparent);
+}
+
+.el-menu {
+  background: transparent !important;
+  border-right: none !important;
+}
+.app-sidebar .el-menu-item {
+  color: var(--ind-text-secondary);
+}
+.app-sidebar .el-menu-item.is-active {
+  color: var(--ind-accent-bright) !important;
+  background: rgba(15, 164, 212, 0.12) !important;
+  border-right: 2px solid var(--ind-accent-bright);
+}
+.app-sidebar .el-menu-item:hover {
+  background: rgba(15, 164, 212, 0.08) !important;
+}
+
+/* 主按钮的青色光晕，对应旧版 command_deck 主按钮的 box-shadow */
+.el-button--primary {
+  box-shadow: 0 6px 20px rgba(15, 164, 212, 0.28);
+}
+.el-button--primary:hover {
+  filter: brightness(1.1);
+}
+
+.el-card {
+  --el-card-bg-color: var(--ind-bg-panel);
+}
+
+.el-table {
+  --el-table-header-bg-color: var(--ind-bg-elevated);
+  --el-table-tr-bg-color: var(--ind-bg-panel);
+  --el-table-row-hover-bg-color: rgba(15, 164, 212, 0.08);
+}
+
+::selection {
+  background: rgba(66, 215, 255, 0.3);
+}

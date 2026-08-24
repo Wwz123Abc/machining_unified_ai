@@ -11,8 +11,12 @@ function onSelect(index: string) {
 
 <template>
   <el-container style="height: 100vh">
-    <el-aside width="220px" style="border-right: 1px solid var(--el-border-color)">
-      <div style="padding: 20px 16px 12px; font-weight: 700; font-size: 16px">工艺智核检索</div>
+    <el-aside width="220px" class="app-sidebar">
+      <div class="app-sidebar__brand">
+        <div class="app-sidebar__kicker">Machining Unified</div>
+        <div class="app-sidebar__title">工艺智核检索</div>
+        <div class="app-sidebar__line"></div>
+      </div>
       <el-menu :default-active="route.path" @select="onSelect">
         <el-menu-item index="/model-search">模型检索</el-menu-item>
         <el-menu-item index="/catalog">零件库</el-menu-item>
