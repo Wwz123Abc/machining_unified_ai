@@ -95,47 +95,28 @@ h4 {
   font-family: "JetBrains Mono", "Consolas", monospace;
 }
 
-/* 侧栏：深色渐变 + 青色品牌线，对应旧版 side-brand/side-title/side-line */
-.app-sidebar {
-  background: linear-gradient(180deg, rgba(5, 13, 20, 0.98), rgba(8, 24, 35, 0.96));
-  border-right: 1px solid rgba(75, 180, 225, 0.22) !important;
-}
-.app-sidebar__brand {
-  padding: 20px 18px 14px;
-}
-.app-sidebar__kicker {
-  color: var(--ind-accent-bright);
-  font-size: 11px;
-  letter-spacing: 0.18em;
-  font-weight: 700;
-  text-transform: uppercase;
-}
-.app-sidebar__title {
-  margin-top: 6px;
-  color: var(--ind-text);
-  font-size: 19px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
-}
-.app-sidebar__line {
-  height: 1px;
-  margin: 14px 0 4px;
-  background: linear-gradient(90deg, var(--ind-accent-bright), transparent);
+/* 顶部导航：深色底 + 青色下划线标记当前页，替代早前的侧栏方案
+   （用户明确要求去掉侧栏）。 */
+.app-header {
+  background: linear-gradient(180deg, rgba(8, 24, 35, 0.98), rgba(5, 13, 20, 0.96));
+  border-bottom: 1px solid rgba(75, 180, 225, 0.22) !important;
+  padding: 0 24px !important;
 }
 
-.el-menu {
+.el-menu--horizontal {
   background: transparent !important;
-  border-right: none !important;
 }
-.app-sidebar .el-menu-item {
+.app-header .el-menu-item {
   color: var(--ind-text-secondary);
+  border-bottom: 2px solid transparent !important;
 }
-.app-sidebar .el-menu-item.is-active {
+.app-header .el-menu-item.is-active {
   color: var(--ind-accent-bright) !important;
-  background: rgba(15, 164, 212, 0.12) !important;
-  border-right: 2px solid var(--ind-accent-bright);
+  background: transparent !important;
+  border-bottom: 2px solid var(--ind-accent-bright) !important;
 }
-.app-sidebar .el-menu-item:hover {
+.app-header .el-menu-item:hover {
+  color: var(--ind-accent-bright) !important;
   background: rgba(15, 164, 212, 0.08) !important;
 }
 

@@ -10,20 +10,51 @@ function onSelect(index: string) {
 </script>
 
 <template>
-  <el-container style="height: 100vh">
-    <el-aside width="220px" class="app-sidebar">
-      <div class="app-sidebar__brand">
-        <div class="app-sidebar__kicker">Machining Unified</div>
-        <div class="app-sidebar__title">工艺智核检索</div>
-        <div class="app-sidebar__line"></div>
+  <el-container direction="vertical" style="height: 100vh">
+    <el-header class="app-header">
+      <div class="app-header__brand">
+        <span class="app-header__kicker">Machining Unified</span>
+        <span class="app-header__title">工艺智核检索</span>
       </div>
-      <el-menu :default-active="route.path" @select="onSelect">
+      <el-menu mode="horizontal" :default-active="route.path" :ellipsis="false" @select="onSelect">
         <el-menu-item index="/model-search">模型检索</el-menu-item>
         <el-menu-item index="/catalog">零件库</el-menu-item>
       </el-menu>
-    </el-aside>
+    </el-header>
     <el-main>
       <router-view />
     </el-main>
   </el-container>
 </template>
+
+<style scoped>
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+  height: 56px;
+}
+.app-header__brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  white-space: nowrap;
+}
+.app-header__kicker {
+  color: var(--ind-accent-bright);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.app-header__title {
+  color: var(--ind-text);
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+.el-menu--horizontal {
+  border-bottom: none !important;
+  flex: 1;
+}
+</style>
