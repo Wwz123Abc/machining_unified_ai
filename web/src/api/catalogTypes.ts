@@ -20,6 +20,9 @@ export interface CatalogOverview {
   issues: string[];
   family_options: string[];
   vendor_category_options: string[];
+  // 四层合并"分类"筛选选项（身份为主分类）：[code, label] 元组，
+  // 前端按 label 展示、按 code 过滤。
+  category_options: [string, string][];
 }
 
 export interface CatalogRow {
@@ -40,5 +43,12 @@ export interface CatalogRow {
   origin_assembly: string | null;
   is_vendor_part: boolean;
   vendor_category: string | null;
+  // 四层合并"分类"（身份为主分类）：display_category 是纯语义标签（不含
+  // "（自动）"徽标，那是渲染时按 auto 拼接的展示格式）；category_source 取
+  // manual/vendor/prefix/geometry 之一；code 是筛选匹配用的稳定键。
+  display_category: string;
+  category_source: "manual" | "vendor" | "prefix" | "geometry";
+  code: string;
+  auto: boolean;
   updated_at: string;
 }

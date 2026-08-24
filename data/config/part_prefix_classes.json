@@ -1,0 +1,288 @@
+{
+  "schema_version": 1,
+  "description": "企业编码前缀 → 系列分类骨架。kind=vendor 的前缀由 vendor_category_rules.json 负责，不走系列层；label 留空时分类列显示'<前缀> 系列'占位，请企业补充真实系列含义。",
+  "prefixes": {
+    "ACQ": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "ALSP": {
+      "count": 5,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "AOB": {
+      "count": 6,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "CABLE": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "CGT": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "CMCT": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "DG": {
+      "count": 2,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "DMSH": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "DTXT": {
+      "count": 12,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "ELATEC": {
+      "count": 3,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "同步带/带轮"
+      ]
+    },
+    "FT": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "FUJIAN": {
+      "count": 2,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "GB": {
+      "count": 11,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "紧固件"
+      ]
+    },
+    "HABASI": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "同步带/带轮"
+      ]
+    },
+    "HIWIN": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "直线导轨/滑块"
+      ]
+    },
+    "HLQ": {
+      "count": 2,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "IGUS": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "IMU": {
+      "count": 271,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "IMUC": {
+      "count": 45,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "JAPT": {
+      "count": 4,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "KBT": {
+      "count": 2,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "MGN": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "直线导轨/滑块"
+      ]
+    },
+    "MGNL": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "MISUMI": {
+      "count": 6,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "轴承"
+      ]
+    },
+    "NEWSPO": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "PLL": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "RGK": {
+      "count": 2,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "SICK": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "SKF": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "轴承"
+      ]
+    },
+    "SLRF": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "SMC": {
+      "count": 1,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": [
+        "气动元件"
+      ]
+    },
+    "SUNON": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "SWDL": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "TEACH": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "UL": {
+      "count": 3,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "WAD": {
+      "count": 2,
+      "kind": "vendor",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "XC": {
+      "count": 25,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    },
+    "XYJB": {
+      "count": 1,
+      "kind": "design",
+      "label": "",
+      "note": "",
+      "vendor_categories": []
+    }
+  }
+}

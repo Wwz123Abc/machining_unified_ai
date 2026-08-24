@@ -34,7 +34,10 @@ const rows = ref<CatalogRow[]>([]);
 const loading = ref(true);
 const loadError = ref<string | null>(null);
 
-const familyFilter = ref<string[]>([]);
+// 四层合并"分类"筛选（身份为主分类）：值是 category_options 里的 code
+// （族代码 / 外购件类别名 / prefix:{前缀}），不是展示文本——展示文本随
+// "（自动）"徽标或两段式前缀系列变化，code 是稳定筛选键。
+const categoryFilter = ref<string[]>([]);
 const keywordFilter = ref("");
 const onlyDesign = ref(false);
 const assemblyFilter = ref<string[]>([]);
@@ -50,7 +53,7 @@ const assemblyOptions = computed(() =>
 
 const filteredRows = computed(() =>
   rows.value.filter((row) => {
-    if (familyFilter.value.length && !familyFilter.value.includes(row.family)) return false;
+    if (categoryFilter.value.length && !categoryFilter.value.includes(row.code)) return false;
     if (keywordFilter.value) {
       const haystack = `${row.part_id} ${row.file_name}`.toLowerCase();
       if (!haystack.includes(keywordFilter.value.toLowerCase())) return false;
@@ -124,7 +127,7 @@ onMounted(async () => {
 <template>
   <div class="catalog-browser">
     <h2>零件库</h2>
-    <p class="catalog-browser__caption">浏览可检索 CAD 目录，查看预览图，按零件族、来源装配等条件筛选。</p>
+    <p class="catalog-browser__caption">浏览可检索 CAD 目录，查看预览图，按分类、来源装配等条件筛选。</p>
 
     <el-alert v-if="loadError" :title="loadError" type="error" show-icon :closable="false" style="margin-bottom: 16px" />
     <el-skeleton v-if="loading" :rows="4" animated />
@@ -156,8 +159,8 @@ onMounted(async () => {
 
       <el-card shadow="never" class="filters">
         <div class="filters__row">
-          <el-select v-model="familyFilter" multiple placeholder="零件族" clearable style="width: 220px">
-            <el-option v-for="opt in overview.family_options" :key="opt" :label="opt" :value="opt" />
+          <el-select v-model="categoryFilter" multiple filterable placeholder="分类" clearable style="width: 260px">
+            <el-option v-for="[code, label] in overview.category_options" :key="code" :label="label" :value="code" />
           </el-select>
           <el-input v-model="keywordFilter" placeholder="图号/文件名关键词" style="width: 220px" clearable />
           <el-checkbox v-model="onlyDesign">仅看带设计属性</el-checkbox>
@@ -182,7 +185,11 @@ onMounted(async () => {
           </template>
         </el-table-column>
         <el-table-column prop="part_id" label="图号" min-width="220" show-overflow-tooltip />
-        <el-table-column prop="family" label="零件族" width="90" />
+        <el-table-column label="分类" width="160" show-overflow-tooltip>
+          <template #default="{ row }: { row: CatalogRow }">
+            {{ row.display_category }}<span v-if="row.auto" class="auto-badge">（自动）</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="vendor_category" label="外购件类别" width="110" />
         <el-table-column prop="origin_assembly" label="来源装配" min-width="180" show-overflow-tooltip />
         <el-table-column prop="updated_at" label="最近更新" width="110" />
@@ -236,6 +243,7 @@ onMounted(async () => {
 .filters__row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-bottom: 12px; }
 .filters__row:last-child { margin-bottom: 0; }
 .thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 4px; display: block; }
+.auto-badge { color: var(--el-text-color-secondary); font-size: 12px; }
 .detail-panel { margin-top: 24px; }
 .detail-panel__actions { display: flex; align-items: center; gap: 24px; margin-top: 12px; flex-wrap: wrap; }
 .override-form { display: flex; align-items: center; gap: 8px; }

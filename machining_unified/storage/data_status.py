@@ -21,6 +21,7 @@ from machining_unified.knowledge.manifests import (
     decomposed_parts_rule_version,
     load_decomposed_parts,
 )
+from machining_unified.knowledge.part_classification import resolve_display_category
 from machining_unified.knowledge.vendor_classification import classify_vendor_part
 from machining_unified.storage.database_registry import VECTOR_STORES
 
@@ -136,6 +137,19 @@ def catalog_rows() -> list[dict[str, Any]]:
         # 台账里没有条目，两个字段都保持 None/False，是正常状态不是缺陷
         # （台账覆盖率见 CLAUDE.md 第 8 节，"部分零件无台账条目"是预期分布）。
         ledger_entry = ledger.get(part_id, {})
+        # resolve_display_category() 返回 {label, code, source, auto}；这里改名成
+        # display_category/category_source 是刻意的——《零件分类身份为主改造实施
+        # 文档.md》Step 4 原文写的是 **resolve_display_category(...) 直接展开，
+        # 但该文档 Step 4 验收（rows[0]['display_category']）、Step 5（筛选用
+        # row["code"]）、Step 6 测试（row["category_source"]/row["auto"]）三处
+        # 引用的字段名与 {label, source} 对不上，实测直接展开会让这两个字段读出
+        # None（已用 rows[0] 验证复现）——这里按文档其余各处实际引用的字段名改名，
+        # code/auto 两个名字本来就一致，不受影响。
+        category = resolve_display_category(
+            part_id,
+            part_family=record.get("part_family"),
+            is_vendor_part=bool(ledger_entry.get("is_vendor_part", False)),
+        )
         rows.append(
             {
                 "part_id": part_id,
@@ -161,6 +175,12 @@ def catalog_rows() -> list[dict[str, Any]]:
                 "vendor_category": (
                     classify_vendor_part(part_id) if ledger_entry.get("is_vendor_part") else None
                 ),
+                # 四层合并"分类"列（身份为主分类）：人工覆盖 > 外购件型号 > 编码前缀系列
+                # > 几何兜底。auto=True 表示当前显示的是几何猜测，UI 必须加"（自动）"徽标。
+                "display_category": category["label"],
+                "category_source": category["source"],
+                "code": category["code"],
+                "auto": category["auto"],
                 "updated_at": str(record.get("updated_at") or "")[:10] or "未记录",
             }
         )

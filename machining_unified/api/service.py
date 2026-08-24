@@ -52,6 +52,7 @@ from machining_unified.config.paths import API_JOB_STORE_DIR, PROJECT_ROOT, WEB_
 from machining_unified.dto import GeometryHit, HybridHit, SemanticHit, VisualHit
 from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready, expand_part_relations
 from machining_unified.knowledge.manifests import KNOWN_PART_FAMILIES, set_part_family_override
+from machining_unified.knowledge.part_classification import display_category_options
 from machining_unified.knowledge.vendor_classification import vendor_category_options
 from machining_unified.observability import health
 from machining_unified.observability.metrics import evaluate_alerts, record_query, snapshot
@@ -496,6 +497,10 @@ def catalog_overview() -> dict[str, Any]:
         "issues": status["issues"],
         "family_options": list(_FAMILY_OPTIONS),
         "vendor_category_options": vendor_category_options(),
+        # 四层合并"分类"筛选选项（身份为主分类，见《零件分类身份为主改造实施
+        # 文档.md》）：(code, label) 元组列表——前端按 label 展示、按 code 过滤，
+        # 不受"（自动）"徽标或前缀两段式展示文本影响。
+        "category_options": display_category_options(),
     }
 
 

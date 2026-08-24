@@ -34,6 +34,9 @@ CLASSIFICATION_TREE_PATH = CONFIG_DIR / "classification_tree.json"
 # 的中文同义词"，这份是"外购标准件按品牌/型号特征分到紧固件/轴承/导轨…这类
 # 商用类别"，不共用文件，避免两套用途混进一份配置里改错。
 VENDOR_CATEGORY_RULES_PATH = CONFIG_DIR / "vendor_category_rules.json"
+# 企业编码前缀 → 系列分类骨架（身份为主分类第①步）；由 scripts/build_part_prefix_classes.py
+# 生成统计骨架，企业填 label（系列含义）；文件缺失时 part_classification.py 用"<前缀> 系列"占位。
+PART_PREFIX_CLASSES_PATH = CONFIG_DIR / "part_prefix_classes.json"
 
 ENTERPRISE_DIR = DATA_ROOT / "enterprise"
 CAD_SAMPLES_DIR = ENTERPRISE_DIR / "cad_samples"
