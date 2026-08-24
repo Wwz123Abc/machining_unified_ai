@@ -33,7 +33,7 @@
 | W4 | Three.js 3D 查看器（最大风险项，尽早验证） | 2 |
 | W2 | 模型检索工作区（三检索分支 + 证据分层结果区） | 3 |
 | W3 | 零件库页（数据状态 + 目录浏览 + 筛选 + 分类回写） | 4 |
-| W5 | 知识图谱关系图 + 质量趋势 + N4 追问闭环 | 5 |
+| W5 | 知识图谱关系图 + N4 追问闭环（趋势看板已按用户裁决排除） | 5 |
 | W6 | 替换与交付验收（三浏览器冒烟） | 6 |
 
 ---
@@ -155,18 +155,20 @@ npm run build
 
 ---
 
-## W5 知识图谱关系图 + 质量趋势 + N4 追问闭环
+## W5 知识图谱关系图 + N4 追问闭环
+
+> **范围裁决（2026-08-23，用户确认）**：W5 **只做 KG + N4，不做质量趋势看板**——Q3（nightly 全量档+趋势看板）已于 2026-08-19 按用户要求整体移除（`scripts/nightly_gates.py`、`data/runtime/quality_trend.json`、`render_quality_trend()` 均已删），趋势看板是随它一起删掉的功能，不做等于捡回。知识图谱本身（`knowledge/engineering.py` 的 `build_knowledge_graph`/`expand_part_relations`、`data/runtime/knowledge_graph.json` 缓存、`ui/retrieval_components.py` 的 `render_graph_relations`）**仍然存在且是模型检索的既有功能**，需要复刻到 Web 端。
 
 ### 目标
-KG facts/candidates 分层展示、趋势图、N4 追问状态机在 Web 端走通。
+KG facts/candidates 分层展示、N4 追问状态机在 Web 端走通。
 
 ### 怎么做
-1. **O5 暴露只读接口**：`GET /kg/{part_id}` 包装 `knowledge/engineering.expand_part_relations`（facts/candidates 两键，注意磁盘缓存命中时毫秒级）；`GET /trend` 读取 `data/runtime/quality_trend.json`（**注意**：Q3 已于 2026-08-19 按用户要求整体移除，`quality_trend.json` 已删——若趋势看板也随 Q3 移除，则 W5 只做 KG + N4，需先与用户确认是否还保留趋势图）。
+1. **O5 暴露只读接口**：`GET /kg/{part_id}` 包装 `knowledge/engineering.expand_part_relations`（facts/candidates 两键，注意磁盘缓存命中时毫秒级）。**不做 `GET /trend`**（Q3 已移除，无 `quality_trend.json` 可读）。
 2. **前端 KG 图**：facts（已确认事实边）与 candidates（图谱候选，标注"未确认"）**分开展示、不混排**——证据分层原则。
 3. **N4 追问状态机**：提交 → 后端返回 `needs_clarification=true` → 前端展示补充输入框 → 补充后重检索 → 渲染重排结果；LLM 不可用时优雅降级（无追问、直接排序）。
 
 ### 验收
-① KG 关系图真实数据渲染、facts/candidates 分层；② 趋势图（若保留）读真实数据、文件缺失安静降级；③ N4 追问闭环走通。
+① KG 关系图真实数据渲染、facts/candidates 分层；② N4 追问闭环走通；③ 无质量趋势相关实现（不做已删功能的残留/幽灵 UI）。
 
 ---
 
