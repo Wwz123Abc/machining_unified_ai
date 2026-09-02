@@ -1,4 +1,4 @@
-"""CAD 特征相似检索、解释和跨模态冲突检测。"""
+"""CAD 特征相似检索与解释。"""
 
 from __future__ import annotations
 
@@ -243,7 +243,6 @@ def retrieve_identical_cad(query: dict[str, Any], top_k: int = 20) -> list[dict[
                 "source_file": candidate.get("source_file"),
                 "score": 1.0,
                 "reasons": ["指纹全等：族 / 实体数 / 面数 / 边数 / 顶点数 / 圆柱半径集合 / 体积 / 包围盒比例"],
-                "search_text": candidate.get("search_text", ""),
                 "volume_mm3": candidate.get("features", {}).get("volume_mm3"),
                 "updated_at": candidate.get("updated_at"),
             }
@@ -287,7 +286,6 @@ def retrieve_similar_cad(query: dict[str, Any], top_k: int = 5) -> list[dict[str
                 "source_file": candidate.get("source_file"),
                 "score": score,
                 "reasons": reasons,
-                "search_text": candidate.get("search_text", ""),
                 "volume_mm3": candidate.get("features", {}).get("volume_mm3"),
                 "updated_at": candidate.get("updated_at"),
             }
@@ -381,20 +379,3 @@ def retrieve_similar_cad_by_shape(
             ] + list(candidate.get("reasons", []))
         ranked.append(candidate)
     return ranked
-
-
-def detect_modality_conflicts(features: dict[str, Any], cad_record: dict[str, Any] | None) -> list[str]:
-    """检测文字特征与 CAD 候选之间的明显冲突并交给人工确认。"""
-
-    if not cad_record:
-        return []
-    conflicts: list[str] = []
-    text_type = features.get("part_type")
-    cad_type = cad_record.get("part_type_candidate") or ""
-    if text_type and text_type not in cad_type:
-        conflicts.append(f"文字识别为{text_type}，CAD 候选为{cad_type}。请确认零件类型。")
-    if "薄壁" in features.get("special_features", []) and "薄壁" not in "、".join(
-        cad_record.get("features", {}).get("machining_feature_candidates", [])
-    ):
-        conflicts.append("文字描述包含薄壁，但 CAD 特征未明确识别薄壁；请人工确认壁厚。")
-    return conflicts

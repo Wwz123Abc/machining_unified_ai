@@ -228,6 +228,7 @@ onMounted(async () => {
             :hit="hit"
             kind="geometry"
             :rank="index + 1"
+            :query="selectedRow?.part_id ?? ''"
           />
         </div>
       </el-card>

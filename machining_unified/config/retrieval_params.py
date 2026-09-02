@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from functools import lru_cache
 from typing import Any
 
@@ -44,7 +44,16 @@ _SUM_TOLERANCE = 1e-6
 
 @dataclass(frozen=True)
 class EnsembleRetrieverWeights:
-    """LangChain EnsembleRetriever 的 RRF 权重。"""
+    """词法+语义两路的融合权重。
+
+    2026-08-24 前用于驱动 LangChain EnsembleRetriever；那条嵌套链路已被
+    ``knowledge/engineering.hybrid_retrieve`` 的统一 RRF 重构取代（见
+    RETRIEVAL_QUALITY_OPTIMIZATION.md 问题一/二），LangChain 的
+    EnsembleRetriever 不再参与主打分路径。这两个权重现在只驱动
+    ``ensemble_score`` 这一个纯展示/诊断字段（词法+语义的融合强度，
+    不含常识/图谱那一路），不再反向影响最终排序——字段名、默认值、
+    JSON 配置键都刻意保持不变，避免无意义的破坏性改名。
+    """
 
     lexical: float = 0.35
     semantic: float = 0.65
@@ -52,14 +61,22 @@ class EnsembleRetrieverWeights:
 
 @dataclass(frozen=True)
 class HybridScoreWeights:
-    """工程混合排序。EnsembleRetriever 可用时走 ensemble_*，降级时走 fallback_*。"""
+    """字面（BM25）+ 意思（向量语义）+ 常识（族先验）三路证据的统一 RRF 融合权重。
 
-    ensemble: float = 0.70
-    ensemble_lexical: float = 0.15
-    ensemble_graph: float = 0.15
-    fallback_vector: float = 0.55
-    fallback_lexical: float = 0.35
-    fallback_graph: float = 0.10
+    2026-08-24 重构前是"ensemble 内部已含 lexical 0.35+semantic 0.65，
+    外层又单独加一次 lexical×0.15"的嵌套结构，经审查+复测确认权重被
+    重复计入（真实生效权重词法≈0.395/语义≈0.455/常识=0.15，配置文件上
+    的数字并不代表真实占比），且内层 LangChain EnsembleRetriever 的
+    BM25Retriever 默认只取前 4 名，第 5 名之后 ensemble_score 直接归零
+    （RETRIEVAL_QUALITY_OPTIMIZATION.md 问题一/二）。改成三路各自算全语料
+    名次、一次 RRF 融合后不再有这两个问题；fallback_* 三个字段随之取消——
+    不再有"EnsembleRetriever 这一层挂了"这种独立失败模式需要单独降级
+    （向量检索失败、BM25 失败仍分别保留各自既有的独立降级路径，不受影响）。
+    """
+
+    lexical: float = 0.40
+    semantic: float = 0.45
+    family_prior: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -147,10 +164,7 @@ _ENUM_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
 # 必须和为 1 的凸组合；值是该分组内构成一次打分的字段集合。
 _CONVEX_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
     "ensemble": (("lexical", "semantic"),),
-    "hybrid": (
-        ("ensemble", "ensemble_lexical", "ensemble_graph"),
-        ("fallback_vector", "fallback_lexical", "fallback_graph"),
-    ),
+    "hybrid": (("lexical", "semantic", "family_prior"),),
 }
 
 
@@ -244,9 +258,3 @@ def get_retrieval_params() -> RetrievalParams:
     path = RETRIEVAL_PARAMS_PATH
     modified_ns = path.stat().st_mtime_ns if path.exists() else 0
     return _cached_load(str(path), modified_ns)
-
-
-def describe_effective_params() -> dict[str, Any]:
-    """导出当前生效的全部权重，供审计与页面展示。"""
-
-    return asdict(get_retrieval_params())

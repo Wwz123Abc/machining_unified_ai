@@ -94,9 +94,9 @@ JSON 日志刻意使用 ASCII 转义（中文形如 `文字`）。日志要经�
 .\.venv\Scripts\python.exe scripts\check_databases.py
 ```
 
-## Web 前端（进行中，见 `WEB_FRONTEND_MIGRATION.md`）
+## Web 前端（已切换完成，2026-08-23）
 
-正在把表现层从 Streamlit 换成 Vue3 + Element Plus（`web/`），检索/知识/存储等底层逻辑不变，由 FastAPI 服务壳（`machining_unified/api/service.py`）统一提供 HTTP 接口。换栈完成前，`app.py` 的 Streamlit 页面仍是默认入口。
+表现层已从 Streamlit 换成 Vue3 + Element Plus（`web/`），检索/知识/存储等底层逻辑不变，由 FastAPI 服务壳（`machining_unified/api/service.py`）单端口（8000）统一承载 Web 页面与 API。Streamlit（8503）已停用，旧 UI 代码（`app.py`/`app_pages/`/`machining_unified/ui/`）保留为历史、可随时切回。前端换栈方案与验收记录见计划文档（`docs/INDUSTRIALIZATION_PLAN.md`）§8 第十三~十七轮；检索质量优化与代码审查发现见 `docs/RETRIEVAL_QUALITY_OPTIMIZATION.md`。
 
 本地开发（前端热更新，代理到本机 API）：
 

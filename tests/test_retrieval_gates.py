@@ -37,7 +37,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from machining_unified.cad.extraction import extract_step_features  # noqa: E402
 from machining_unified.config.paths import CAD_CATALOG_PATH  # noqa: E402
 from machining_unified.knowledge.engineering import (  # noqa: E402
     _cached_knowledge_graph,

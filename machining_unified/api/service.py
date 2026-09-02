@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import io
 import json
-import logging
 import os
 import tempfile
 import time
@@ -50,11 +49,13 @@ from machining_unified.cad.visual import _mesh_triangles, cached_thumbnail
 from machining_unified.config.logging_setup import configure_logging
 from machining_unified.config.paths import API_JOB_STORE_DIR, PROJECT_ROOT, WEB_DIST_DIR
 from machining_unified.dto import GeometryHit, HybridHit, SemanticHit, VisualHit
+from machining_unified.knowledge.engineering import FAMILY_LABELS as ENGINEERING_FAMILY_LABELS
 from machining_unified.knowledge.engineering import ensure_knowledge_graph_ready, expand_part_relations
 from machining_unified.knowledge.manifests import KNOWN_PART_FAMILIES, set_part_family_override
 from machining_unified.knowledge.part_classification import display_category_options
 from machining_unified.knowledge.vendor_classification import vendor_category_options
 from machining_unified.observability import health
+from machining_unified.observability.feedback import record_feedback
 from machining_unified.observability.metrics import evaluate_alerts, record_query, snapshot
 from machining_unified.services.model_search import save_step_upload, search_by_image, search_by_step, search_by_text
 from machining_unified.services.plm_connector import find_part_by_id, validate_bom
@@ -134,6 +135,13 @@ class TextSearchRequest(BaseModel):
     # 两个复选框（app_pages/model_search.py 的 nl_enabled/rerank_enabled）。
     nl_enabled: bool = False
     rerank_enabled: bool = False
+    # 用户手动选定的零件族代码（shaft/sleeve/plate/housing/complex/general
+    # 之一），可选。这是"半个固定模板"：类别由 LLM 猜测会有真实误判风险
+    # （N6 曾修过的 bug：LLM 把"45钢的轴类零件"猜成 shaft，真实几何族却是
+    # housing），用户直接选定即可整类消除这个失败模式，且不依赖 DeepSeek
+    # 是否配置。材料/表面处理/关键词这类开放词表不适合做成固定选项，
+    # 仍交给 NL 翻译层或纯文字检索处理，不在这个字段的范围内。
+    category: str | None = None
 
 
 def _geometry_hit_to_dict(hit: GeometryHit) -> dict[str, Any]:
@@ -172,7 +180,7 @@ def _hybrid_hit_to_dict(hit: HybridHit) -> dict[str, Any]:
         "vector_score": hit.vector_score,
         "lexical_score": hit.lexical_score,
         "ensemble_score": hit.ensemble_score,
-        "graph_score": hit.graph_score,
+        "family_prior": hit.family_prior,
         "evidence": list(hit.evidence),
         "functions": list(hit.functions),
         "source_file": hit.source_file,
@@ -232,7 +240,9 @@ def _reranked_hit_to_dict(item: Any) -> dict[str, Any]:
     return hit
 
 
-def _run_text_search(query_text: str, nl_enabled: bool, rerank_enabled: bool, top_k: int) -> dict[str, Any]:
+def _run_text_search(
+    query_text: str, nl_enabled: bool, rerank_enabled: bool, top_k: int, category: str | None = None
+) -> dict[str, Any]:
     """文字检索用例编排：可选自然语言翻译（N1/N3）+ 可选 LLM 重排（N4）。
 
     与 app_pages/model_search.py 的同名函数是同一段编排逻辑的两份独立实现
@@ -240,9 +250,13 @@ def _run_text_search(query_text: str, nl_enabled: bool, rerank_enabled: bool, to
     必须保持一致——任何一处改动都要同步到另一处，靠这段注释而不是共享
     函数体来提醒，因为两个入口的调用约定（st.session_state vs HTTP 请求/
     响应）本身就不同，硬拆共享函数收益有限，反而增加间接层。
+
+    ``category`` 非空时，用户手动选定的类别**无条件覆盖** LLM 可能猜出的
+    类别，且完全跳过翻译层（不受 ``nl_enabled`` 影响）——这是确定性信号，
+    没有理由再经过一次可能出错、可能超时的 LLM 调用。
     """
 
-    from machining_unified.services.nl_search import search_by_natural_language
+    from machining_unified.services.nl_search import StructuredQuery, search_by_natural_language, search_by_structured_query
     from machining_unified.services.rerank import rerank_with_llm
 
     nl_structured = None
@@ -250,22 +264,28 @@ def _run_text_search(query_text: str, nl_enabled: bool, rerank_enabled: bool, to
     reranked = None
     rerank_degraded_reason = None
 
+    def _search(wide_top_k: int) -> tuple[Any, Any, str | None]:
+        if category:
+            structured = StructuredQuery(
+                category=category,
+                keywords=query_text or None,
+                raw_category_label=ENGINEERING_FAMILY_LABELS.get(category, category),
+            )
+            return search_by_structured_query(structured, top_k=wide_top_k), structured, "使用手动选择的类别，未调用自然语言翻译"
+        if nl_enabled:
+            return search_by_natural_language(query_text, top_k=wide_top_k)
+        return search_by_text(query_text, top_k=wide_top_k), None, None
+
     if rerank_enabled:
         wide_top_k = max(20, top_k)
-        if nl_enabled:
-            results, nl_structured, nl_note = search_by_natural_language(query_text, top_k=wide_top_k)
-        else:
-            results = search_by_text(query_text, top_k=wide_top_k)
+        results, nl_structured, nl_note = _search(wide_top_k)
         rerank_result = rerank_with_llm(query_text, results.hybrid)
         if rerank_result.needs_clarification:
             return {"clarification_pending": True, "clarification_question": rerank_result.clarification_question}
         reranked = rerank_result.ranked[:top_k]
         rerank_degraded_reason = rerank_result.degraded_reason
     else:
-        if nl_enabled:
-            results, nl_structured, nl_note = search_by_natural_language(query_text, top_k=top_k)
-        else:
-            results = search_by_text(query_text, top_k=top_k)
+        results, nl_structured, nl_note = _search(top_k)
 
     return {
         "clarification_pending": False,
@@ -297,9 +317,15 @@ def _text_search_response(outcome: dict[str, Any]) -> dict[str, Any]:
 def search_text(request: TextSearchRequest) -> dict[str, Any]:
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="query 不能为空")
+    if request.category and request.category not in ENGINEERING_FAMILY_LABELS:
+        raise HTTPException(
+            status_code=400, detail=f"未知的类别代码：{request.category!r}，只能是 {tuple(ENGINEERING_FAMILY_LABELS)} 之一"
+        )
     started = time.perf_counter()
     try:
-        outcome = _run_text_search(request.query.strip(), request.nl_enabled, request.rerank_enabled, request.top_k)
+        outcome = _run_text_search(
+            request.query.strip(), request.nl_enabled, request.rerank_enabled, request.top_k, request.category
+        )
     except Exception as error:  # noqa: BLE001 - API 请求边界，同 app.py 的 UI 请求边界说明
         record_query("文字描述", time.perf_counter() - started, success=False)
         logger.exception("文字检索失败", extra={"query_length": len(request.query)})
@@ -357,11 +383,19 @@ def kg_relations(part_id: str) -> dict[str, Any]:
 def search_step(file: UploadFile = File(...), top_k: int = 3) -> dict[str, Any]:
     started = time.perf_counter()
     query_path: Path | None = None
+    query_mesh: dict[str, Any] | None = None
     try:
         content = file.file.read()
         adapter = _UploadedFileAdapter(file.filename or "query.step", content)
         query_path = save_step_upload(adapter)
         result = search_by_step(query_path, top_k=top_k)
+        try:
+            # 查询文件用完即删（见下面 finally），三维预览必须在删除前现算；
+            # 失败只降级为没有预览，不能拖累已经算出的检索结果——同一原则见
+            # generate_rag_explanation 的独立 try/except（本文件其它检索分支）。
+            query_mesh = _prepare_mesh_payload(_mesh_triangles(str(query_path.resolve())), _MESH_MAX_TRIANGLES)
+        except Exception:  # noqa: BLE001 - 网格解析失败模式同 get_mesh，不可枚举
+            logger.exception("查询文件三维预览生成失败，不影响检索结果", extra={"file_name": file.filename})
     except ValueError as error:
         record_query("STEP 模型", time.perf_counter() - started, success=False)
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -377,6 +411,7 @@ def search_step(file: UploadFile = File(...), top_k: int = 3) -> dict[str, Any]:
         "identical": [_geometry_hit_to_dict(hit) for hit in result.identical],
         "geometry": [_geometry_hit_to_dict(hit) for hit in result.geometry],
         "semantic": [_semantic_hit_to_dict(hit) for hit in result.semantic],
+        "query_mesh": query_mesh,
     }
 
 
@@ -437,6 +472,30 @@ def bom_validate(request: BomValidateRequest) -> dict[str, Any]:
     if not request.part_ids:
         raise HTTPException(status_code=400, detail="part_ids 不能为空")
     return validate_bom(request.part_ids)
+
+
+class FeedbackRequest(BaseModel):
+    part_id: str
+    query: str
+    result_snapshot: dict[str, Any]
+    reason: str = ""
+
+
+@app.post("/feedback")
+def submit_feedback(request: FeedbackRequest) -> dict[str, Any]:
+    """结果反馈闭环（数据补齐与试运行实施方案 D5）：结果卡片"标记这条不对"
+    按钮的落盘入口。不做审批/统计面板，D6 试运行阶段人工翻 feedback.json 即可。
+    """
+
+    if not request.part_id.strip():
+        raise HTTPException(status_code=400, detail="part_id 不能为空")
+    record_feedback(
+        part_id=request.part_id,
+        query=request.query,
+        result_snapshot=request.result_snapshot,
+        reason=request.reason,
+    )
+    return {"status": "ok"}
 
 
 # ---- 网格导出（W4，见 WEB_FRONTEND_MIGRATION.md）----

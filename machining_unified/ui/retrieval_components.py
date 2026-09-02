@@ -253,7 +253,7 @@ def render_reranked_results(items: Sequence[Any], families: Sequence[str], degra
             st.write(f"**{index}. {hit.part_id} · {hit.family_label}**")
             st.caption(
                 f"混合相关度 {hit.score:.3f} ｜向量 {hit.vector_score:.3f} ｜"
-                f"BM25 {hit.lexical_score:.3f} ｜图谱 {hit.graph_score:.3f}"
+                f"BM25 {hit.lexical_score:.3f} ｜族先验 {hit.family_prior:.3f}"
             )
             if item.reason:
                 st.write(f"**为什么选它**：{item.reason}")
@@ -279,7 +279,7 @@ def render_hybrid_results(items: Sequence[HybridHit], families: Sequence[str]) -
             st.write(f"**{index}. {hit.part_id} · {hit.family_label}**")
             st.caption(
                 f"混合相关度 {hit.score:.3f} ｜向量 {hit.vector_score:.3f} ｜"
-                f"BM25 {hit.lexical_score:.3f} ｜图谱 {hit.graph_score:.3f}"
+                f"BM25 {hit.lexical_score:.3f} ｜族先验 {hit.family_prior:.3f}"
             )
             st.write("证据维度：" + "、".join(hit.evidence))
             st.write("功能候选：" + "、".join(hit.functions))

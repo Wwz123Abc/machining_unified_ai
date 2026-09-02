@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from machining_unified.cad.extraction import extract_step_features  # noqa: E402
-from machining_unified.cad.retrieval import load_cad_catalog, score_cad_similarity  # noqa: E402
+from machining_unified.cad.retrieval import load_cad_catalog  # noqa: E402
 from machining_unified.retrieval.cad_rag import (  # noqa: E402
     get_vector_store,
     semantic_document_text,

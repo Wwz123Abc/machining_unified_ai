@@ -22,9 +22,6 @@ MULTIMODAL_MANIFEST_PATH = CATALOG_DIR / "unified_multimodal_manifest.json"
 # 装配拆解的来源台账：记录每个零件出自哪个装配、被哪些装配共用。
 DECOMPOSED_PARTS_PATH = CATALOG_DIR / "decomposed_parts.json"
 
-KNOWLEDGE_DIR = DATA_ROOT / "knowledge"
-TEMPLATES_DIR = KNOWLEDGE_DIR / "templates"
-
 # 检索打分权重的外置配置；文件不存在时使用代码内的默认值。
 CONFIG_DIR = DATA_ROOT / "config"
 RETRIEVAL_PARAMS_PATH = CONFIG_DIR / "retrieval_params.json"
@@ -37,6 +34,13 @@ VENDOR_CATEGORY_RULES_PATH = CONFIG_DIR / "vendor_category_rules.json"
 # 企业编码前缀 → 系列分类骨架（身份为主分类第①步）；由 scripts/build_part_prefix_classes.py
 # 生成统计骨架，企业填 label（系列含义）；文件缺失时 part_classification.py 用"<前缀> 系列"占位。
 PART_PREFIX_CLASSES_PATH = CONFIG_DIR / "part_prefix_classes.json"
+
+# GNN 零件分类模型（外部训练产物，"3D_STEP_Classification" 项目导出，2026-08-26
+# 引入）：只作为"分类"列四层合并解析（knowledge/part_classification.py）第④层
+# 几何兜底的替代实现，导入期（scripts/build_cad_catalog.py）离线跑一次、结果
+# 写进目录，不在检索/展示时现算——不替换 `classify_part_family` 本身，检索
+# 链路（族路由/几何相似度打分）继续用几何规则，零改动。
+GNN_CLASSIFIER_MODEL_DIR = DATA_ROOT / "models" / "gnn_part_classifier"
 
 ENTERPRISE_DIR = DATA_ROOT / "enterprise"
 CAD_SAMPLES_DIR = ENTERPRISE_DIR / "cad_samples"
@@ -65,6 +69,9 @@ METRICS_SNAPSHOT_PATH = RUNTIME_DIR / "metrics_snapshot.json"
 # 每个任务一个文件、原子写：提交它的 worker 建文件写 pending，处理完的
 # worker（可能是同一个）覆盖写 done/error，任意 worker 的 GET 都读同一份。
 API_JOB_STORE_DIR = RUNTIME_DIR / "search_jobs"
+# 检索结果反馈闭环（工业化计划 D5）。JSON Lines 格式、只追加：见
+# observability/feedback.py 顶部注释，为什么不用"整份数组读-改-写"。
+FEEDBACK_PATH = RUNTIME_DIR / "feedback.json"
 
 VECTOR_STORES_DIR = DATA_ROOT / "vector_stores"
 CAD_VECTOR_DIR = VECTOR_STORES_DIR / "cad_semantic"
@@ -74,11 +81,3 @@ MULTIMODAL_VECTOR_DIR = VECTOR_STORES_DIR / "multimodal"
 # npm run build 输出到 web/dist，O5 服务壳静态托管它（见 api/service.py）。
 # 未构建时目录不存在，服务壳安静跳过挂载，API 仍可独立启动。
 WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
-
-
-def ensure_runtime_directories() -> None:
-    """仅创建允许在应用运行时写入的本地目录。"""
-
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    MESH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    VISUAL_CACHE_DIR.mkdir(parents=True, exist_ok=True)

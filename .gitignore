@@ -31,3 +31,6 @@ data/knowledge/source_documents/
 
 # 本地 OCR 模型体积较大，不提交远端
 data/models/tessdata/
+# GNN 实验产物与第三方 vendor 代码（并发会话的实验性工作，不入版本库）
+data/models/gnn_part_classifier/
+machining_unified/knowledge/_gnn_vendor/

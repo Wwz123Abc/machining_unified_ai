@@ -13,6 +13,7 @@ import { useModelSearchStore, type QueryMode } from "@/stores/modelSearch";
 import GeometryResultCard from "@/components/results/GeometryResultCard.vue";
 import HybridResultCard from "@/components/results/HybridResultCard.vue";
 import VisualResultCard from "@/components/results/VisualResultCard.vue";
+import StepViewer3D from "@/components/viewer3d/StepViewer3D.vue";
 
 const store = useModelSearchStore();
 
@@ -22,6 +23,19 @@ const queryText = ref("");
 // 需要关闭时把这行改回 ref(false) 并把下面的复选框加回模板即可。
 const nlEnabled = ref(true);
 const rerankEnabled = ref(false);
+// 类别手动选择（半个固定模板）：与 cad/extraction.classify_part_family
+// 的 6 个几何族一一对应，值留空表示"不限"。用户手选时后端会跳过 LLM
+// 猜测直接使用这个值，消除"LLM 把类别猜错导致正确记录被过滤掉"这类
+// 失败模式（对齐 CatalogBrowser.vue 的 FAMILY_CODE_BY_LABEL 同一份映射）。
+const categoryOptions: { label: string; value: string }[] = [
+  { label: "轴类零件", value: "shaft" },
+  { label: "套筒/衬套类零件", value: "sleeve" },
+  { label: "板件/法兰类零件", value: "plate" },
+  { label: "箱体/支架类零件", value: "housing" },
+  { label: "复杂机械零件", value: "complex" },
+  { label: "通用机械零件", value: "general" },
+];
+const categoryFilter = ref<string | null>(null);
 const stepUploadRef = ref<UploadInstance>();
 const imageUploadRef = ref<UploadInstance>();
 const stepFile = ref<File | null>(null);
@@ -78,7 +92,13 @@ async function onSubmit() {
         : nlEnabled.value
           ? "正在执行自然语言翻译与结构化检索"
           : "正在执行中文语义与工程混合检索";
-      const result = await searchText(queryText.value.trim(), store.topK, nlEnabled.value, rerankEnabled.value);
+      const result = await searchText(
+        queryText.value.trim(),
+        store.topK,
+        nlEnabled.value,
+        rerankEnabled.value,
+        categoryFilter.value,
+      );
       if (result.needs_clarification) {
         store.clarification = {
           originalQuery: queryText.value.trim(),
@@ -87,7 +107,7 @@ async function onSubmit() {
         };
         store.textResult = null;
       } else {
-        store.setTextResult(result);
+        store.setTextResult(result, queryText.value.trim());
       }
     } else if (store.mode === "step") {
       statusLabel.value = "正在解析 STEP 并执行多路检索";
@@ -128,8 +148,9 @@ async function onSubmitClarification() {
         nlEnabled: store.clarification.nlEnabled,
       };
     } else {
+      const originalQuery = store.clarification.originalQuery;
       store.clarification = null;
-      store.setTextResult(result);
+      store.setTextResult(result, `${originalQuery}（补充：${clarificationAnswer.value.trim()}）`);
     }
     clarificationAnswer.value = "";
   } catch (error) {
@@ -171,6 +192,13 @@ const nlRecognizedCaption = computed(() => {
 
         <el-form-item v-if="store.mode === 'text'" label="零件描述">
           <el-input v-model="queryText" type="textarea" :rows="2" placeholder="例如：带键槽的轴类零件" />
+        </el-form-item>
+
+        <el-form-item v-if="store.mode === 'text'" label="类别（可选）">
+          <el-select v-model="categoryFilter" clearable placeholder="不限" style="max-width: 240px">
+            <el-option v-for="opt in categoryOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+          </el-select>
+          <div class="workbench__hint">手动选定类别会跳过自然语言猜测，直接按这个类别过滤，更准但不影响材料等其它条件。</div>
         </el-form-item>
 
         <el-form-item v-else-if="store.mode === 'step'" label="STEP 文件（.step / .stp）">
@@ -245,7 +273,7 @@ const nlRecognizedCaption = computed(() => {
         </p>
         <el-empty v-if="!store.textResult!.reranked!.length" description="没有可展示的候选。" />
         <div v-else class="results-grid">
-          <HybridResultCard v-for="(hit, index) in store.textResult!.reranked!" :key="hit.part_id" :hit="hit" :rank="index + 1" />
+          <HybridResultCard v-for="(hit, index) in store.textResult!.reranked!" :key="hit.part_id" :hit="hit" :rank="index + 1" :query="store.textQuery" />
         </div>
       </template>
       <template v-else>
@@ -263,13 +291,15 @@ const nlRecognizedCaption = computed(() => {
         />
         <el-empty v-if="!store.textResult!.hybrid?.length" description="工程混合检索没有返回模型。" />
         <div v-else class="results-grid">
-          <HybridResultCard v-for="(hit, index) in store.textResult!.hybrid" :key="hit.part_id" :hit="hit" :rank="index + 1" />
+          <HybridResultCard v-for="(hit, index) in store.textResult!.hybrid" :key="hit.part_id" :hit="hit" :rank="index + 1" :query="store.textQuery" />
         </div>
       </template>
     </div>
 
-    <!-- STEP 检索结果：身份区（指纹全等）+ 相似区（几何相似）共用同一个网格，
-         与 render_step_results 的排布方式一致；语义分支不单独展示。 -->
+    <!-- STEP 检索结果：查询文件预览固定占第一格，之后是身份区（指纹全等）
+         + 相似区（几何相似），语义分支不单独展示。三列定宽网格（一行三个），
+         与文字/图片结果共用的自适应网格分开，因为这里需要"预览始终在最前"
+         这个固定顺序，auto-fill 在窄屏下会打乱这个顺序观感。 -->
     <div v-if="showStepResults" class="results-section">
       <h3>检索结果</h3>
       <p class="results-section__caption">查询文件：{{ store.stepResult!.queryFileName }}</p>
@@ -280,13 +310,21 @@ const nlRecognizedCaption = computed(() => {
         v-if="!store.stepResult!.data.identical.length && !store.stepResult!.data.geometry.length"
         description="CAD 目录中没有可比较的模型。"
       />
-      <div v-else class="results-grid">
+      <div v-else class="results-grid results-grid--step">
+        <el-card shadow="never" class="result-card">
+          <template #header>
+            <div class="result-card__title">上传的查询文件</div>
+            <div class="result-card__caption">{{ store.stepResult!.queryFileName }}</div>
+          </template>
+          <StepViewer3D :payload="store.stepResult!.data.query_mesh" :height="260" />
+        </el-card>
         <GeometryResultCard
           v-for="(hit, index) in store.stepResult!.data.identical"
           :key="'identical-' + hit.part_id"
           :hit="hit"
           kind="identical"
           :rank="index + 1"
+          :query="store.stepResult!.queryFileName"
         />
         <GeometryResultCard
           v-for="(hit, index) in store.stepResult!.data.geometry"
@@ -294,6 +332,7 @@ const nlRecognizedCaption = computed(() => {
           :hit="hit"
           kind="geometry"
           :rank="index + 1"
+          :query="store.stepResult!.queryFileName"
         />
       </div>
     </div>
@@ -304,7 +343,7 @@ const nlRecognizedCaption = computed(() => {
       <img v-if="store.imageResult!.queryImageUrl" :src="store.imageResult!.queryImageUrl" alt="查询图片" class="query-image" />
       <el-empty v-if="!store.imageResult!.items.length" description="视觉检索没有返回模型。" />
       <div v-else class="results-grid">
-        <VisualResultCard v-for="(hit, index) in store.imageResult!.items" :key="hit.part_id" :hit="hit" :rank="index + 1" />
+        <VisualResultCard v-for="(hit, index) in store.imageResult!.items" :key="hit.part_id" :hit="hit" :rank="index + 1" query="[图片检索]" />
       </div>
     </div>
   </div>
@@ -319,5 +358,14 @@ const nlRecognizedCaption = computed(() => {
 .results-section { margin-top: 28px; }
 .results-section__caption { font-size: 13px; color: var(--el-text-color-secondary); margin: 4px 0 12px; }
 .results-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+/* STEP 检索结果固定一行三个：查询预览必须排在第一格，auto-fill 在窄屏下
+   会让候选先换行、预览顺序看着就乱了，所以这里不用自适应列数。 */
+.results-grid--step { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 720px) {
+  .results-grid--step { grid-template-columns: 1fr; }
+}
 .query-image { max-width: 320px; display: block; margin-bottom: 16px; border-radius: var(--el-border-radius-base); }
+.result-card { height: 100%; }
+.result-card__title { font-weight: 600; font-size: 14px; }
+.result-card__caption { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 2px; word-break: break-all; }
 </style>

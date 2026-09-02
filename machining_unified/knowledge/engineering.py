@@ -335,8 +335,24 @@ def expand_part_relations(part_id: str) -> dict[str, list[dict[str, str]]]:
     return {"facts": facts, "candidates": candidates}
 
 
-def _family_score(query: str, profile: dict[str, Any]) -> float:
-    query_tokens = set(tokenize(query))
+def _family_score(query_tokens: frozenset[str], profile: dict[str, Any]) -> float:
+    """族先验（family prior）：查询词与族画像词的重合度。
+
+    2026-08-24 P2-a 曾尝试把归一化从"只除以查询词数"改成 Dice 系数（除以两侧
+    词数均值），假设是长查询里的虚词会稀释命中占比（问题四）。**独立黄金集复测
+    证伪了这个假设**：Dice 版本没有修复问题四本要解决的负例命中率回归
+    （`'XC3-KJ-555'`/`'装配体'` 两个失败案例根因是 BM25 词法层面的同批次相邻件
+    近似打平、以及短查询下的强词法+族重合，都与查询长度稀释无关），反而让
+    hybrid Recall@10 从 31.0% 掉到 27.6%、category 从 25% 掉到 12.5%——已改回
+    原公式。改名为 family_prior（诚实反映它是词袋重合而非知识图谱）予以保留，
+    长度归一化本身不予采纳；负例命中率回归仍待后续单独排查，不能靠这个公式解决。
+
+    2026-08-25 参数从原始 ``query`` 字符串改成调用方预先算好的 ``query_tokens``：
+    这个函数在同一次检索里会对全库每条记录各调用一次，query 本身不变，之前
+    每次调用都重新 tokenize(query) 是纯浪费——3091 条目录下实测 cProfile 显示
+    这一处贡献了检索总耗时的可观比例。tokenize(profile) 无法类似地提到循环外
+    （每条记录的族画像文本不同），只优化确定重复的这一半。
+    """
     profile_tokens = set(tokenize(" ".join([profile["name"], *profile["functions"], *profile["assembly"], *profile["maintenance"]])))
     return len(query_tokens & profile_tokens) / max(1, len(query_tokens))
 
@@ -344,53 +360,125 @@ def _family_score(query: str, profile: dict[str, Any]) -> float:
 def route_engineering_intent(query: str, records: list[dict[str, Any]] | None = None, top_families: int = 2) -> list[str]:
     # 无关文本不返回类别；层级检索随后搜索全库，避免硬过滤误丢有效证据。
     records = records or load_cad_catalog()
+    query_tokens = frozenset(tokenize(query))
     representative = {part_family(record): engineering_profile(record) for record in records}
-    scored = sorted(((family, _family_score(query, profile)) for family, profile in representative.items()), key=lambda item: item[1], reverse=True)
+    scored = sorted(((family, _family_score(query_tokens, profile)) for family, profile in representative.items()), key=lambda item: item[1], reverse=True)
     if not scored or scored[0][1] <= 0:
         return []
     threshold = max(0.08, scored[0][1] * 0.35)
     return [family for family, score in scored if score >= threshold][:top_families]
 
 
-def _bm25_rank(query: str, records: list[dict[str, Any]]) -> dict[str, float]:
-    # 当工程师使用精确术语时，词法 BM25 为语义向量提供补充。
-    try:
-        from rank_bm25 import BM25Plus
+# RRF（Reciprocal Rank Fusion）标准常数，控制融合对名次差异的敏感度——
+# 值越小，头部名次差异对融合分影响越大；60 是信息检索文献里的常见默认值，
+# 本库候选规模（几百条）没有理由偏离这个惯例值，不引入一个新的魔法数字。
+_RRF_K = 60
+# RRF 融合分本身很小（约 1/60 量级）。三路权重和为 1 时，某条记录若在
+# 三路都排名第一，理论满分恰为 1/(K+1)——乘回这个常数把最终分数重新
+# 映射到 0~1，不是为了好看，是 UI 从一开始就假设"混合相关度"落在 0~1
+# 区间展示，这层既有约定不该被这次重构顺带破坏。
+_RRF_SCORE_NORMALIZER = _RRF_K + 1
 
-        corpus = [tokenize(enriched_text(record)) for record in records]
-        values = [float(value) for value in BM25Plus(corpus).get_scores(tokenize(query))]
-        minimum, maximum = min(values, default=0.0), max(values, default=0.0)
-        span = maximum - minimum
-        return {record["part_id"]: ((value - minimum) / span if span else 0.0) for record, value in zip(records, values)}
+
+def _rank_positive_scores(scores: dict[str, float]) -> dict[str, int]:
+    """把 part_id → 分数 转成 part_id → 名次（从 1 开始），只对分数为正的
+    记录赋名次。
+
+    分数 <=0 表示这一路信号对这条记录没有任何真实依据（比如 BM25 原始分数
+    为 0，意味着一个查询词都不重合）——不参与该路的名次排列，不能靠
+    "矬子里拔将军"式的相对排序被拉到高位冒充真实匹配。这是
+    RETRIEVAL_QUALITY_OPTIMIZATION.md 问题三的核心修复：min-max 归一化
+    只用于展示（見 `_minmax_normalize`），不用于判断"这一路到底有没有信号"。
+    """
+    ranked = sorted((part_id for part_id, score in scores.items() if score > 0), key=lambda part_id: -scores[part_id])
+    return {part_id: rank for rank, part_id in enumerate(ranked, start=1)}
+
+
+def _rrf_contribution(rank: int | None) -> float:
+    return 1.0 / (_RRF_K + rank) if rank is not None else 0.0
+
+
+def _minmax_normalize(scores: dict[str, float]) -> dict[str, float]:
+    """仅用于展示层的相对强弱归一化，不用于判断有无信号（见上）。"""
+    values = list(scores.values())
+    minimum, maximum = min(values, default=0.0), max(values, default=0.0)
+    span = maximum - minimum
+    return {key: ((value - minimum) / span if span else 0.0) for key, value in scores.items()}
+
+
+# BM25 索引缓存：键 = (目录 mtime, 候选集 part_id 元组)。2026-08-25 之前每次查询
+# 都用 BM25Plus(corpus) 现建索引——508~915 条时建索引成本淹没在其它耗时里
+# 不明显，导入到 3091 条后单次查询实测 12~16 秒，绝大部分时间花在重复对
+# 全量候选分词、重算 IDF 上，而不是真正的排名计算。同一个候选集合（最常见
+# 的是全量目录）在同一个目录版本下，索引内容与查询无关，值得跨查询复用；
+# 目录一旦重建（mtime 变化）旧索引自动失效，不会读到过期语料。
+_BM25_INDEX_CACHE_MAXSIZE = 8
+_bm25_index_cache: dict[tuple[int, tuple[str, ...]], Any] = {}
+
+
+def _bm25_index_for(records: list[dict[str, Any]]) -> Any:
+    from rank_bm25 import BM25Plus
+
+    catalog_mtime_ns = CAD_CATALOG_PATH.stat().st_mtime_ns if CAD_CATALOG_PATH.is_file() else 0
+    key = (catalog_mtime_ns, tuple(str(record["part_id"]) for record in records))
+    cached = _bm25_index_cache.get(key)
+    if cached is not None:
+        return cached
+    corpus = [tokenize(enriched_text(record)) for record in records]
+    index = BM25Plus(corpus)
+    if len(_bm25_index_cache) >= _BM25_INDEX_CACHE_MAXSIZE:
+        _bm25_index_cache.pop(next(iter(_bm25_index_cache)))
+    _bm25_index_cache[key] = index
+    return index
+
+
+def _bm25_raw_scores(query: str, records: list[dict[str, Any]]) -> dict[str, float]:
+    """真实 BM25Plus 原始分数（未归一化）。
+
+    当工程师使用精确术语时，词法 BM25 为语义向量提供补充。原始分数就是 0
+    时代表这条记录与查询没有任何词面重合——这是"库里没有"该被诚实表达的
+    信号；min-max 归一化会把哪怕最不相关的候选也拉到 0~1 区间，因此只能
+    拿归一化结果做展示用的相对强弱（`_minmax_normalize`），不能拿它判断
+    有没有信号。
+    """
+    try:
+        index = _bm25_index_for(records)
+        values = [float(value) for value in index.get_scores(tokenize(query))]
+        return {record["part_id"]: value for record, value in zip(records, values)}
     except (ImportError, ValueError, ZeroDivisionError, TypeError):
         # 已枚举：rank_bm25 未安装、语料为空或分词结果非法。
         # 此前是完全静默的降级：BM25 失效后改用类别相似度顶替词法分，
         # 排序质量明显下降却不留任何痕迹。必须记录。
         logger.exception("BM25 词法排序不可用，已降级为类别相似度", extra={"record_count": len(records)})
-        return {record["part_id"]: _family_score(query, engineering_profile(record)) for record in records}
-
-
-def _langchain_ensemble_rank(query: str, records: list[dict[str, Any]]) -> dict[str, float]:
-    # EnsembleRetriever 将 BM25 与限定在同一候选集的 Chroma 查询融合，
-    # 防止无关文档占用排序位置。
-    """Use LangChain's EnsembleRetriever to fuse BM25 and Chroma with RRF."""
-    from machining_unified.retrieval.cad_rag import build_cad_documents, get_vector_store
-    from langchain_classic.retrievers import EnsembleRetriever
-    from langchain_community.retrievers import BM25Retriever
-
-    documents = build_cad_documents(records)
-    lexical = BM25Retriever.from_documents(documents, preprocess_func=tokenize)
-    semantic = get_vector_store().as_retriever(search_kwargs={"k": len(records), "filter": {"part_id": {"$in": [record["part_id"] for record in records]}}})
-    weights = get_retrieval_params().ensemble
-    ensemble = EnsembleRetriever(retrievers=[lexical, semantic], weights=[weights.lexical, weights.semantic])
-    ordered = ensemble.invoke(query)
-    return {document.metadata.get("part_id", ""): 1.0 - index / max(1, len(ordered)) for index, document in enumerate(ordered)}
+        query_tokens = frozenset(tokenize(query))
+        return {record["part_id"]: _family_score(query_tokens, engineering_profile(record)) for record in records}
 
 
 def hybrid_retrieve(query: str, top_k: int = 5, candidates: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    # 各检索分支独立降级；警告随结果返回，使界面能披露向量或融合分支不可用。
+    """字面（BM25）+ 意思（向量语义）+ 常识（族先验）三路证据，一次 RRF 融合出最终排序。
+
+    **2026-08-24 重构**，替代此前"LangChain EnsembleRetriever 内部先融合
+    BM25+语义，外层又对 BM25 单独重复加权一次"的嵌套实现（诊断与证据见
+    ``RETRIEVAL_QUALITY_OPTIMIZATION.md`` 问题一/二/三，独立黄金集复测
+    数字见该文档第 3 节）：
+
+    - 三路各自基于**全语料**分数算名次，不再有"BM25Retriever 默认只取
+      前 4 名、第 5 名之后融合分直接归零"的隐藏截断；
+    - lexical 只在这一次 RRF 里出现一次，不再被外层重复加权；
+    - 分数 <=0 的记录不参与该路名次排列（`_rank_positive_scores`），
+      "库里确实没有能匹配的"不会被 min-max 拉到高位冒充真实命中。
+
+    **降级路径的变化，必须在这里说明，不是静默改变**：此前"LangChain
+    EnsembleRetriever 不可用 → 独立加权混排"这条独立降级分支随本次重构
+    一并取消——不是少做了一层保护，是它要应对的那个中间组件（嵌套的
+    EnsembleRetriever）已经不存在了。真正的两条降级路径原样保留：
+    向量检索失败仍走下面这段既有的 try/except（退化为 BM25+图谱）；
+    BM25 失败仍走 `_bm25_raw_scores` 内部既有的 try/except（退化为
+    族相似度）。
+    """
     records = candidates or load_cad_catalog()
     weights = get_retrieval_params().hybrid
+    ensemble_weights = get_retrieval_params().ensemble
     vector_scores: dict[str, float] = {}
     retrieval_warnings: list[str] = []
     try:
@@ -402,37 +490,50 @@ def hybrid_retrieve(query: str, top_k: int = 5, candidates: list[dict[str, Any]]
         # 与企业证据库同一组失败模式：库缺失、文件损坏或被占用、Chroma 内部错误。
         logger.exception("CAD 向量检索不可用，已降级为 BM25 与知识规则", extra={"record_count": len(records)})
         retrieval_warnings.append(f"向量检索不可用，已降级为 BM25 与知识规则：{error}")
-    bm25_scores = _bm25_rank(query, records)
-    try:
-        ensemble_scores = _langchain_ensemble_rank(query, records)
-    except (ImportError, ChromaError, OSError, ValueError, RuntimeError, KeyError) as error:
-        # EnsembleRetriever 跨 langchain-classic / langchain-community 两个包，
-        # 版本漂移时最常见的就是 ImportError 与 KeyError；其余同向量库失败模式。
-        logger.exception("EnsembleRetriever 不可用，已使用独立混合排序", extra={"record_count": len(records)})
-        ensemble_scores = {}
-        retrieval_warnings.append(f"LangChain EnsembleRetriever 不可用，已使用独立混合排序：{error}")
+
+    bm25_raw = _bm25_raw_scores(query, records)
+    bm25_display = _minmax_normalize(bm25_raw)
+    # "graph" 是历史误称：knowledge/engineering.build_knowledge_graph 的图谱边
+    # 从未参与这里的打分，真正算出这个分数的是 _family_score 的词袋重合——
+    # 2026-08-24 P2-a 改名为 family_prior 以诚实反映它的真实来源
+    # （RETRIEVAL_QUALITY_OPTIMIZATION.md 问题四）。
+    query_tokens = frozenset(tokenize(query))
+    family_prior_raw = {str(record["part_id"]): _family_score(query_tokens, engineering_profile(record)) for record in records}
+
+    lexical_ranks = _rank_positive_scores(bm25_raw)
+    semantic_ranks = _rank_positive_scores(vector_scores)
+    family_prior_ranks = _rank_positive_scores(family_prior_raw)
+
     results = []
     for record in records:
+        part_id = str(record["part_id"])
         profile = engineering_profile(record)
-        vector = vector_scores.get(record["part_id"], 0.0)
-        lexical = bm25_scores.get(record["part_id"], 0.0)
-        ensemble = ensemble_scores.get(record["part_id"], 0.0)
-        graph_score = _family_score(query, profile)
+        vector = vector_scores.get(part_id, 0.0)
+        lexical = bm25_display.get(part_id, 0.0)
+        family_prior = family_prior_raw.get(part_id, 0.0)
+
+        lexical_rrf = _rrf_contribution(lexical_ranks.get(part_id))
+        semantic_rrf = _rrf_contribution(semantic_ranks.get(part_id))
+        family_prior_rrf = _rrf_contribution(family_prior_ranks.get(part_id))
+        # ensemble_score 现在是"词法+语义"两路单独融合出的分数（沿用
+        # ensemble 配置节的 lexical/semantic 权重），只作展示/诊断用途，
+        # 不再反向参与外层 score 计算——避免重演问题一那种"内层已经融合
+        # 过、外层又拿它加一次"的重复计入。
+        ensemble = (ensemble_weights.lexical * lexical_rrf + ensemble_weights.semantic * semantic_rrf) * _RRF_SCORE_NORMALIZER
         score = (
-            ensemble * weights.ensemble + lexical * weights.ensemble_lexical + graph_score * weights.ensemble_graph
-            if ensemble_scores
-            else vector * weights.fallback_vector + lexical * weights.fallback_lexical + graph_score * weights.fallback_graph
-        )
+            weights.lexical * lexical_rrf + weights.semantic * semantic_rrf + weights.family_prior * family_prior_rrf
+        ) * _RRF_SCORE_NORMALIZER
+
         evidence = []
         if vector:
             evidence.append("Chroma 向量")
-        if lexical:
+        if lexical_ranks.get(part_id) is not None:
             evidence.append("BM25 工程文本")
         if ensemble:
-            evidence.append("LangChain EnsembleRetriever")
-        if graph_score:
-            evidence.append("知识图谱类别/功能")
-        results.append({"record": record, "profile": profile, "score": round(score, 4), "vector_score": round(vector, 4), "lexical_score": round(lexical, 4), "ensemble_score": round(ensemble, 4), "graph_score": round(graph_score, 4), "evidence": evidence or ["无有效证据"], "retrieval_warning": "\n".join(retrieval_warnings) or None})
+            evidence.append("词法+语义融合（RRF）")
+        if family_prior:
+            evidence.append("族先验（类别/功能词重合）")
+        results.append({"record": record, "profile": profile, "score": round(score, 4), "vector_score": round(vector, 4), "lexical_score": round(lexical, 4), "ensemble_score": round(ensemble, 4), "family_prior": round(family_prior, 4), "evidence": evidence or ["无有效证据"], "retrieval_warning": "\n".join(retrieval_warnings) or None})
     return sorted(results, key=lambda item: item["score"], reverse=True)[:top_k]
 
 
@@ -452,6 +553,20 @@ def hybrid_retrieve(query: str, top_k: int = 5, candidates: list[dict[str, Any]]
 _MIN_FALLBACK_NAME_LENGTH = 6
 
 
+@lru_cache(maxsize=4096)
+def _token_boundary_pattern(token: str) -> re.Pattern[str]:
+    """按 token 缓存编译好的正则。token 只取决于目录里零件的自身名，跟查询
+    文本无关，也跟目录版本无关（同一个字符串永远编译出同一个模式）——
+    2026-08-25 从 `_contains_as_token` 里拆出来直接缓存，因为 `_identifier_matches`
+    对全库每条记录都可能调用一次这个匹配，之前每次查询都重新编译全部
+    "自身名不是标准图号格式"的记录（3091 条目录下实测约 1334 条），
+    cProfile 显示单次查询里这一处编译开销就有 1.7 秒，且这部分工作在
+    不同查询之间是完全重复的。
+    """
+    pattern = re.escape(token)
+    return re.compile(rf"(?<![0-9A-Za-z]){pattern}(?![0-9A-Za-z])", re.IGNORECASE)
+
+
 def _contains_as_token(text: str, token: str) -> bool:
     """大小写不敏感的精确子串匹配，且不允许 token 是更长字母数字串的一部分。
 
@@ -459,8 +574,7 @@ def _contains_as_token(text: str, token: str) -> bool:
     "XC1-KJ" 之类短名字被 "XC1-KJXYZ" 这种更长的无关串误命中。
     连字符不在 ``[0-9A-Za-z]`` 内，天然构成边界，不需要特殊处理。
     """
-    pattern = re.escape(token)
-    return re.search(rf"(?<![0-9A-Za-z]){pattern}(?![0-9A-Za-z])", text, re.IGNORECASE) is not None
+    return _token_boundary_pattern(token).search(text) is not None
 
 
 def _identifier_matches(query: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -500,12 +614,25 @@ def _identifier_matches(query: str, records: list[dict[str, Any]]) -> list[dict[
 def _pin_identifier_hits(
     ranked: list[dict[str, Any]], identifier_ids: set[str], top_k: int
 ) -> list[dict[str, Any]]:
-    """把精确图号命中的条目移到最前，真实分数不变，只调整排序位置。"""
+    """把精确图号命中的条目移到最前，真实分数不变，只调整排序位置。
+
+    多个图号命中互相排序时，不能沿用 ``hybrid_retrieve`` 的混合分——那个分数
+    里含语义（BGE）分量，而 BGE 在本库上已实测没有排序能力（见 CLAUDE.md 第 11 节
+    "裸 BGE 分数在本库上没有排序能力"）。2026-08-24 RRF 重构后语义分量偶然命中
+    某个候选（其余候选因不在向量检索 top-k 内而语义分为 0）会让它在混合分上
+    压过真正的精确/更完整匹配——实测查询 "XC11-KJ-N-585" 时，恰好带有语义分的
+    "XC11-KJ@IMUC60-110-000"（其自身图号只是 "XC11-KJ"）排到了完整匹配
+    "XC11-KJ-N-585" 前面。图号命中之间比的是"谁匹配得更完整/更具体"，
+    与语义相关度无关，因此按自身图号长度降序排序——更长的图号是更精确的匹配
+    （"XC11-KJ-N-585" 天然包含 "XC11-KJ" 作为子串，但不代表二者同样精确）。
+    长度相同时保留 hybrid_retrieve 的原始分数顺序作为次级排序。
+    """
 
     if not identifier_ids:
         return ranked[:top_k]
     pinned = [item for item in ranked if str(item["record"]["part_id"]) in identifier_ids]
     remaining = [item for item in ranked if str(item["record"]["part_id"]) not in identifier_ids]
+    pinned.sort(key=lambda item: len(str(item["record"]["part_id"]).split("@", 1)[0]), reverse=True)
     return (pinned + remaining)[:top_k]
 
 
@@ -523,7 +650,8 @@ def hierarchical_retrieve(query: str, top_k: int = 3) -> tuple[list[dict[str, An
     identifier_ids = {str(record["part_id"]) for record in identifier_records}
 
     families = route_engineering_intent(query, records)
-    scores = [_family_score(query, engineering_profile(record)) for record in records]
+    query_tokens = frozenset(tokenize(query))
+    scores = [_family_score(query_tokens, engineering_profile(record)) for record in records]
     if not scores or max(scores) <= 0:
         scoped = records
         reported_families: list[str] = []

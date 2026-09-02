@@ -29,6 +29,9 @@ export const useModelSearchStore = defineStore("modelSearch", () => {
   const topK = ref(2);
 
   const textResult = ref<TextSearchResponse | null>(null);
+  // 反馈闭环（D5）需要"这次提交的是什么查询"，与 textResult 分开存一份——
+  // 追问补充后重新检索会覆盖 textResult，但反馈按钮要展示的是原始问题。
+  const textQuery = ref("");
   const stepResult = ref<StepResultState | null>(null);
   const imageResult = ref<ImageResultState | null>(null);
   // N4 追问：与 textResult 分开存放（对齐 Streamlit 版 nl_clarification
@@ -40,8 +43,9 @@ export const useModelSearchStore = defineStore("modelSearch", () => {
   const loading = ref(false);
   const error = ref<string | null>(null);
 
-  function setTextResult(result: TextSearchResponse) {
+  function setTextResult(result: TextSearchResponse, query?: string) {
     textResult.value = result;
+    if (query !== undefined) textQuery.value = query;
   }
 
   function setStepResult(data: StepSearchResponse, queryFileName: string) {
@@ -56,6 +60,7 @@ export const useModelSearchStore = defineStore("modelSearch", () => {
     mode,
     topK,
     textResult,
+    textQuery,
     stepResult,
     imageResult,
     clarification,

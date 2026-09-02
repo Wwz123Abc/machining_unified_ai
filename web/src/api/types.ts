@@ -22,7 +22,7 @@ export interface HybridHit {
   vector_score: number;
   lexical_score: number;
   ensemble_score: number;
-  graph_score: number;
+  family_prior: number;
   evidence: string[];
   functions: string[];
   source_file: string | null;
@@ -41,10 +41,19 @@ export interface VisualHit {
 // 起 Streamlit 版就不再单独展示它——见 CLAUDE.md 第 12 节），
 // 因此这里不为它定义完整类型，接口层只是原样透传、前端不消费。
 
+export interface MeshPayload {
+  vertices: number[];
+  indices: number[];
+  triangle_count: number;
+}
+
 export interface StepSearchResponse {
   identical: GeometryHit[];
   geometry: GeometryHit[];
   semantic: unknown[];
+  // 查询文件用完即删（服务端不持久化上传），预览网格随检索结果一次性带回；
+  // 网格解析失败时为 null，不影响 identical/geometry 的检索结果本身。
+  query_mesh: MeshPayload | null;
 }
 
 export interface StructuredQuery {

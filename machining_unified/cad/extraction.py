@@ -422,19 +422,3 @@ def extract_step_features(
     }
     record["search_text"] = textify_cad_features(record)
     return record
-
-
-def build_cad_context(cad_record: dict[str, Any]) -> str:
-    """将增强版 CAD 特征压缩成工艺 RAG 可使用的受控上下文。"""
-
-    if not cad_record:
-        return ""
-    semantics = cad_record.get("features", {}).get("geometry_semantics", {})
-    return (
-        f"\n[上传 CAD 模型：{cad_record['file_name']}，part_id={cad_record['part_id']}]\n"
-        f"CAD 初步特征：{cad_record['features']}\n"
-        f"CAD 检索文本：{cad_record.get('search_text', textify_cad_features(cad_record))}\n"
-        f"零件类型候选：{cad_record.get('part_type_candidate')}\n"
-        f"几何语义候选：{semantics}\n"
-        "CAD 派生类别和加工特征均为候选，必须结合图纸与人工审核确认。\n"
-    )

@@ -5,12 +5,14 @@
 // 用 kind 区分"身份依据"还是"相似依据"，不是两套组件）。
 import StepViewer3D from "@/components/viewer3d/StepViewer3D.vue";
 import KgRelations from "@/components/results/KgRelations.vue";
+import FeedbackButton from "@/components/results/FeedbackButton.vue";
 import type { GeometryHit } from "@/api/types";
 
 const props = defineProps<{
   hit: GeometryHit;
   kind: "identical" | "geometry";
   rank: number;
+  query: string;
 }>();
 
 const metadataParts = (() => {
@@ -38,6 +40,7 @@ const metadataParts = (() => {
     <!-- 知识图谱关联只对相似候选展示，对齐 render_step_results：identical
          区是"指纹全等"的强身份信号，不需要再叠加图谱候选去解释它。 -->
     <KgRelations v-if="kind === 'geometry'" :part-id="hit.part_id" />
+    <FeedbackButton :part-id="hit.part_id" :query="query" :result-snapshot="hit" />
   </el-card>
 </template>
 

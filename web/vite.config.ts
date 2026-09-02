@@ -15,6 +15,7 @@ export default defineConfig({
       "/healthz": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/metrics": { target: "http://127.0.0.1:8000", changeOrigin: true },
       "/bom": { target: "http://127.0.0.1:8000", changeOrigin: true },
+      "/feedback": { target: "http://127.0.0.1:8000", changeOrigin: true },
       // 裸路径 "/catalog" 同时是零件库页面路由（router/index.ts）和这里
       // 要代理的 API 前缀（/catalog/rows 等）——与 api/service.py 的
       // _FRONTEND_EXACT_ROUTES 是同一个坑的另一层：Vite 的代理按前缀匹配，

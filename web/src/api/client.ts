@@ -35,11 +35,18 @@ export async function searchText(
   topK: number,
   nlEnabled: boolean,
   rerankEnabled: boolean,
+  category?: string | null,
 ): Promise<TextSearchResponse> {
   const response = await fetch("/search/text", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, top_k: topK, nl_enabled: nlEnabled, rerank_enabled: rerankEnabled }),
+    body: JSON.stringify({
+      query,
+      top_k: topK,
+      nl_enabled: nlEnabled,
+      rerank_enabled: rerankEnabled,
+      category: category || null,
+    }),
   });
   await assertOk(response);
   return response.json();
@@ -72,6 +79,17 @@ export async function searchStep(file: File, topK: number): Promise<StepSearchRe
   const response = await fetch(`/search/step?top_k=${topK}`, { method: "POST", body: form });
   await assertOk(response);
   return response.json();
+}
+
+// 结果反馈闭环（数据补齐与试运行实施方案 D5）：把"这条不对"落到
+// data/runtime/feedback.json，供试运行阶段人工翻阅归因，不做审批/统计面板。
+export async function submitFeedback(partId: string, query: string, resultSnapshot: unknown, reason: string): Promise<void> {
+  const response = await fetch("/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ part_id: partId, query, result_snapshot: resultSnapshot, reason }),
+  });
+  await assertOk(response);
 }
 
 async function submitImageSearch(file: File, topK: number): Promise<string> {

@@ -6,9 +6,10 @@
 // 三维查看器代替静态预览图——信息量更大（可旋转查看真实形状），
 // 且直接复用 W4 的组件，不需要新开一条"重新渲染成图片"的链路。
 import StepViewer3D from "@/components/viewer3d/StepViewer3D.vue";
+import FeedbackButton from "@/components/results/FeedbackButton.vue";
 import type { VisualHit } from "@/api/types";
 
-defineProps<{ hit: VisualHit; rank: number }>();
+defineProps<{ hit: VisualHit; rank: number; query: string }>();
 </script>
 
 <template>
@@ -18,6 +19,7 @@ defineProps<{ hit: VisualHit; rank: number }>();
     </template>
     <StepViewer3D :part-id="hit.part_id" :height="260" />
     <p class="result-card__caption">方式：{{ hit.method }} ｜来源：{{ hit.source_file || "未知" }}</p>
+    <FeedbackButton :part-id="hit.part_id" :query="query" :result-snapshot="hit" />
   </el-card>
 </template>
 

@@ -75,7 +75,6 @@ def _geometry_hits(items: list[dict[str, Any]]) -> tuple[GeometryHit, ...]:
             model_group_id=str(item.get("model_group_id") or item["part_id"]),
             model_group_type=str(item.get("model_group_type") or "单模型"),
             component_count=int(item.get("component_count") or 1),
-            search_text=str(item.get("search_text") or ""),
             volume_mm3=item.get("volume_mm3"),
             updated_at=item.get("updated_at"),
         )
@@ -117,7 +116,7 @@ def _hybrid_hits(items: list[dict[str, Any]]) -> tuple[HybridHit, ...]:
             vector_score=float(item["vector_score"]),
             lexical_score=float(item["lexical_score"]),
             ensemble_score=float(item["ensemble_score"]),
-            graph_score=float(item["graph_score"]),
+            family_prior=float(item["family_prior"]),
             evidence=tuple(item.get("evidence", ())),
             functions=tuple(item["profile"].get("functions", ())),
             source_file=str(item["record"].get("source_file") or ""),

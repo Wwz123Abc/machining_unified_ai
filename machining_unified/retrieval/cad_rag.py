@@ -16,7 +16,6 @@ from langchain_openai import ChatOpenAI
 from machining_unified.cad.extraction import textify_cad_features
 from machining_unified.config.paths import CAD_VECTOR_DIR, PROJECT_ROOT
 from machining_unified.dto import SemanticHit
-from machining_unified.knowledge.manifests import assembly_manifest_for
 
 
 VECTOR_DIR = CAD_VECTOR_DIR

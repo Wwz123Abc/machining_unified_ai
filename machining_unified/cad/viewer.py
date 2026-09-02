@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import streamlit as st
 
-from machining_unified.config.paths import MESH_CACHE_DIR, PROJECT_ROOT
+from machining_unified.config.paths import MESH_CACHE_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -403,18 +403,3 @@ def render_step_file(source: Path, *, key: str, height: int = PREVIEW_HEIGHT) ->
         st.warning("该检索结果的 STEP 源文件不存在，无法显示三维模型。")
         return
     render_step_payload(step_mesh_payload(str(source.resolve())), key=key, height=height)
-
-
-def render_step_model(record: dict[str, Any], *, key: str, height: int = PREVIEW_HEIGHT) -> None:
-    """将目录记录对应的真实 STEP 模型显示为自动旋转、可拖动接管的三维视图。"""
-    source_file = record.get("source_file")
-    if not source_file and record.get("part_id"):
-        # 兼容热更新前已存在的检索结果：旧结果对象可能没有 source_file，
-        # 此时依据稳定的 part_id 从最新目录补回真实 STEP 路径。
-        from machining_unified.cad.retrieval import load_cad_catalog
-
-        source_file = next(
-            (item.get("source_file") for item in load_cad_catalog() if item.get("part_id") == record["part_id"]),
-            None,
-        )
-    render_step_file((PROJECT_ROOT / str(source_file or "")).resolve(), key=key, height=height)

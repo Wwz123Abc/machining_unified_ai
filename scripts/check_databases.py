@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -74,8 +75,11 @@ def check_catalog() -> tuple[int, list[str], str | None]:
     return len(records), errors, version_note
 
 
-def check_manifests(catalog_count: int) -> list[str]:
+def check_manifests(catalog_count: int, *, allow_stale_multimodal: bool = False) -> tuple[list[str], list[str]]:
+    """返回 (errors, notes)。multimodal 落后目录只在 allow_stale_multimodal=True 时降级为 note。"""
+
     errors: list[str] = []
+    notes: list[str] = []
     part_manifest = load_json(PART_MANIFEST_PATH, list)
     manifest_ids = [str(item.get("part_id", "")) for item in part_manifest]
     if len(manifest_ids) != len(set(manifest_ids)):
@@ -88,15 +92,20 @@ def check_manifests(catalog_count: int) -> list[str]:
     multimodal = load_json(MULTIMODAL_MANIFEST_PATH, dict)
     indexed = multimodal.get("searchable_model_count")
     if indexed is not None and int(indexed) != catalog_count:
-        errors.append(
-            f"multimodal manifest count ({indexed}) differs from CAD catalog ({catalog_count})"
-        )
-    return errors
+        message = f"multimodal manifest count ({indexed}) differs from CAD catalog ({catalog_count})"
+        if allow_stale_multimodal:
+            notes.append(f"[allow-stale-multimodal] {message}（图片检索当前隐藏，未随本次导入重建，预期状态）")
+        else:
+            errors.append(message)
+    return errors, notes
 
 
-def check_vector_stores(catalog_count: int) -> tuple[dict[str, int], list[str]]:
+def check_vector_stores(
+    catalog_count: int, *, allow_stale_multimodal: bool = False
+) -> tuple[dict[str, int], list[str], list[str]]:
     counts: dict[str, int] = {}
     errors: list[str] = []
+    notes: list[str] = []
     for spec in VECTOR_STORES:
         if not spec.directory.is_dir():
             errors.append(f"vector store directory is missing: {spec.directory}")
@@ -108,13 +117,15 @@ def check_vector_stores(catalog_count: int) -> tuple[dict[str, int], list[str]]:
             counts[spec.key] = count
             if count <= 0:
                 errors.append(f"vector collection is empty: {spec.collection}")
-            if spec.key in {"cad_semantic", "multimodal"} and count != catalog_count:
-                errors.append(
-                    f"{spec.collection} count ({count}) differs from CAD catalog ({catalog_count})"
-                )
+            if count != catalog_count:
+                message = f"{spec.collection} count ({count}) differs from CAD catalog ({catalog_count})"
+                if spec.key == "multimodal" and allow_stale_multimodal:
+                    notes.append(f"[allow-stale-multimodal] {message}（图片检索当前隐藏，未随本次导入重建，预期状态）")
+                elif spec.key in {"cad_semantic", "multimodal"}:
+                    errors.append(message)
         except Exception as error:  # Keep checking the other independent stores.
             errors.append(f"cannot open {spec.collection}: {error}")
-    return counts, errors
+    return counts, errors, notes
 
 
 def check_decomposed_ledger() -> str | None:
@@ -136,10 +147,30 @@ def check_decomposed_ledger() -> str | None:
     return f"decomposed_parts ledger rule_version: {version}"
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--allow-stale-multimodal",
+        action="store_true",
+        help=(
+            "multimodal 向量库/清单落后 CAD 目录时降级为提示而非错误——"
+            "图片检索目前在界面隐藏，批量导入零散零件时可以跳过重建这套索引，"
+            "省下多视角渲染的耗时；图片检索重新启用前需要补跑一次 build_unified_index.py。"
+        ),
+    )
+    return parser.parse_args()
+
+
 def main() -> int:
+    args = parse_args()
     catalog_count, errors, version_note = check_catalog()
-    errors.extend(check_manifests(catalog_count))
-    counts, vector_errors = check_vector_stores(catalog_count)
+    manifest_errors, manifest_notes = check_manifests(
+        catalog_count, allow_stale_multimodal=args.allow_stale_multimodal
+    )
+    errors.extend(manifest_errors)
+    counts, vector_errors, vector_notes = check_vector_stores(
+        catalog_count, allow_stale_multimodal=args.allow_stale_multimodal
+    )
     errors.extend(vector_errors)
 
     print(f"CAD catalog: {catalog_count}")
@@ -151,6 +182,8 @@ def main() -> int:
     ledger_note = check_decomposed_ledger()
     if ledger_note:
         print(ledger_note)
+    for note in manifest_notes + vector_notes:
+        print(note)
 
     if errors:
         print("\nIntegrity check failed:")

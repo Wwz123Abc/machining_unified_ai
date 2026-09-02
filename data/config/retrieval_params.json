@@ -4,12 +4,9 @@
     "semantic": 0.65
   },
   "hybrid": {
-    "ensemble": 0.7,
-    "ensemble_lexical": 0.15,
-    "ensemble_graph": 0.15,
-    "fallback_vector": 0.55,
-    "fallback_lexical": 0.35,
-    "fallback_graph": 0.1
+    "lexical": 0.4,
+    "semantic": 0.45,
+    "family_prior": 0.15
   },
   "geometry_similarity": {
     "part_family": 0.15,

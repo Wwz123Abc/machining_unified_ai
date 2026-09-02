@@ -38,7 +38,6 @@ class GeometryHit:
     model_group_id: str
     model_group_type: str
     component_count: int
-    search_text: str
     # 体积来自 OCP 实测（BRepGProp），文本降级路径或尚未回填的旧记录为 None；
     # updated_at 是目录构建/迁移时间，不是零件本身的设计变更时间。
     volume_mm3: float | None = None
@@ -84,7 +83,7 @@ class HybridHit:
     vector_score: float
     lexical_score: float
     ensemble_score: float
-    graph_score: float
+    family_prior: float
     evidence: tuple[str, ...]
     functions: tuple[str, ...]
     source_file: str

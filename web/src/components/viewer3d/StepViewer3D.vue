@@ -7,9 +7,14 @@ import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
+// 两种取网格的方式二选一：partId 走既有的 /mesh/{part_id} 服务端接口
+// （目录里的模型）；payload 直接吃调用方已经拿到的网格数据（查询上传的
+// STEP 文件——服务端用完即删、没有 part_id 可查，检索响应里已经带回
+// 现算好的网格，不需要再发一次请求）。两者同时存在时 payload 优先。
 const props = withDefaults(
   defineProps<{
-    partId: string;
+    partId?: string;
+    payload?: { vertices: number[]; indices: number[] } | null;
     height?: number;
   }>(),
   { height: 260 },
@@ -58,6 +63,19 @@ async function fetchMesh(partId: string) {
     status.value = "error";
     errorMessage.value = error instanceof Error ? error.message : String(error);
   }
+}
+
+function loadPayload(payload: { vertices: number[]; indices: number[] } | null | undefined) {
+  if (!payload) {
+    status.value = "error";
+    errorMessage.value = "三维预览不可用（模型解析失败）";
+    return;
+  }
+  status.value = "loading";
+  errorMessage.value = "";
+  meshPayload = payload;
+  buildScene();
+  status.value = "ready";
 }
 
 function buildScene() {
@@ -181,15 +199,35 @@ onMounted(() => {
   );
   intersectionObserver.observe(container.value);
 
-  fetchMesh(props.partId);
+  if (props.partId) {
+    fetchMesh(props.partId);
+  } else {
+    loadPayload(props.payload);
+  }
 });
 
 watch(
   () => props.partId,
   (next) => {
+    if (!next) return;
     disposeScene();
     meshPayload = null;
     fetchMesh(next);
+  },
+);
+
+// STEP 检索的"上传的查询文件"预览格走 payload（不是 partId），且不在
+// v-for 里、没有 :key，Vue 会复用同一个组件实例——缺这个 watch 时，
+// 第二次上传新文件后 payload 变了，但已挂载的实例只在 onMounted 时
+// 加载过一次，画面会停留在第一次上传的网格上（实测真实 bug：查询预览
+// 显示旧文件，下面用 part_id 重新拉取的结果卡片却正确刷新，两者对不上）。
+watch(
+  () => props.payload,
+  (next) => {
+    if (props.partId) return; // partId 存在时以它为准，payload 只是兜底通道
+    disposeScene();
+    meshPayload = null;
+    loadPayload(next);
   },
 );
 

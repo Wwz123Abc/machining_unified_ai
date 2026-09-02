@@ -1,0 +1,207 @@
+{
+  "queries": [
+    {
+      "query": "TEACH-CAD-001",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "part_id",
+      "negative_part_ids": ["TEACH-CAD-002", "TEACH-CAD-003"],
+      "source": "样例集迁移"
+    },
+    {
+      "query": "查一下 IMU180-222-037 这个件",
+      "expected_part_ids": ["IMU180-222-037"],
+      "query_type": "part_id",
+      "negative_part_ids": ["IMU180-222-038"],
+      "source": "I 组已确认连续图号对（孪生件，图号通道应精确命中）"
+    },
+    {
+      "query": "110021025401-J-CRB06-D65-NM",
+      "expected_part_ids": ["110021025401-J-CRB06-D65-NM"],
+      "query_type": "part_id",
+      "negative_part_ids": [],
+      "source": "M1/I 组已确认真孪生（客户编码 vs 供应商型号）"
+    },
+    {
+      "query": "XC3-KJ-555",
+      "expected_part_ids": ["XC3-KJ-555"],
+      "query_type": "part_id",
+      "negative_part_ids": ["XC3-KJ-25", "XC3-KJ-8"],
+      "source": "R4 图号门禁供应商件定向用例（自由格式图号，子串兜底通道）"
+    },
+    {
+      "query": "XC11-KJ-N-585",
+      "expected_part_ids": ["XC11-KJ-N-585"],
+      "query_type": "part_id",
+      "negative_part_ids": ["XC6-KJ", "XC7-KJ"],
+      "source": "I1 端到端验证使用的 4 件组（同一装配复用件）"
+    },
+    {
+      "query": "IMU108-300-023",
+      "expected_part_ids": ["IMU108-300-023"],
+      "query_type": "part_id",
+      "negative_part_ids": ["IMU108-300-011"],
+      "source": "真实目录图号（housing 族代表件）"
+    },
+    {
+      "query": "45钢的轴类零件",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "material",
+      "negative_part_ids": ["TEACH-CAD-002", "TEACH-CAD-003"],
+      "source": "样例集迁移（N6 修复验证：material 0%→100%）"
+    },
+    {
+      "query": "带法兰的轴承座，材质是45钢",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "material",
+      "negative_part_ids": ["TEACH-CAD-003"],
+      "source": "N1 验收例句（真实 DeepSeek 翻译验证过，识别 material=45钢）"
+    },
+    {
+      "query": "304不锈钢薄壁套筒",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "material",
+      "negative_part_ids": ["TEACH-CAD-001"],
+      "source": "样例集迁移"
+    },
+    {
+      "query": "45钢的套筒",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "material",
+      "negative_part_ids": ["TEACH-CAD-001"],
+      "source": "按已知材料标注构造（套筒教学件材料标注）"
+    },
+    {
+      "query": "薄壁套筒类零件",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "category",
+      "negative_part_ids": [],
+      "source": "样例集迁移"
+    },
+    {
+      "query": "给我一个轴承座",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "category",
+      "negative_part_ids": ["TEACH-CAD-003"],
+      "source": "N1 验收同族查询（housing 族，轴承座语义）"
+    },
+    {
+      "query": "箱体类零件",
+      "expected_part_ids": ["TEACH-CAD-003"],
+      "query_type": "category",
+      "negative_part_ids": ["TEACH-CAD-001", "TEACH-CAD-002"],
+      "source": "教学件 housing 族分类"
+    },
+    {
+      "query": "法兰盘",
+      "expected_part_ids": ["110031006401 AB725-10-prox-KJ-0528"],
+      "query_type": "category",
+      "negative_part_ids": [],
+      "source": "真实目录 complex 族含法兰特征件"
+    },
+    {
+      "query": "轴类零件",
+      "expected_part_ids": ["IMUC40-730-002"],
+      "query_type": "category",
+      "negative_part_ids": ["IMU140-312-001"],
+      "source": "真实目录 shaft 族代表件（175 个 shaft 中取一个）"
+    },
+    {
+      "query": "套筒/衬套类零件",
+      "expected_part_ids": ["IMU140-312-001"],
+      "query_type": "category",
+      "negative_part_ids": ["IMUC40-730-002"],
+      "source": "真实目录 sleeve 族代表件（15 个）"
+    },
+    {
+      "query": "细长轴类零件，包含多级圆柱面和端面，用于旋转支承",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "shape",
+      "negative_part_ids": [],
+      "source": "样例集迁移"
+    },
+    {
+      "query": "带键槽的轴类零件",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "shape",
+      "negative_part_ids": ["TEACH-CAD-002", "TEACH-CAD-003"],
+      "source": "test_api_service/gates 既有查询（真实使用场景）"
+    },
+    {
+      "query": "带键槽的传动轴",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "shape",
+      "negative_part_ids": ["IMUC40-730-002"],
+      "source": "按文件名 shaft_keyway 构造（键槽特征）"
+    },
+    {
+      "query": "薄壁的圆筒状零件",
+      "expected_part_ids": ["TEACH-CAD-002"],
+      "query_type": "shape",
+      "negative_part_ids": ["TEACH-CAD-001"],
+      "source": "按文件名 thin_wall_sleeve 构造"
+    },
+    {
+      "query": "带轴承孔的箱体，用于容纳旋转组件",
+      "expected_part_ids": ["TEACH-CAD-003"],
+      "query_type": "function",
+      "negative_part_ids": [],
+      "source": "样例集迁移"
+    },
+    {
+      "query": "用来支撑轴的零件",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "function",
+      "negative_part_ids": ["TEACH-CAD-002"],
+      "source": "按 housing 族功能描述（支撑/容纳旋转组件）构造"
+    },
+    {
+      "query": "传递转矩的零件",
+      "expected_part_ids": ["TEACH-CAD-001"],
+      "query_type": "function",
+      "negative_part_ids": [],
+      "source": "shaft 族功能候选（传递转矩/旋转支撑）"
+    },
+    {
+      "query": "带轴承孔、能装轴承的件",
+      "expected_part_ids": ["TEACH-CAD-003"],
+      "query_type": "function",
+      "negative_part_ids": ["TEACH-CAD-001"],
+      "source": "housing 族装配候选（可容纳轴承）"
+    },
+    {
+      "query": "连接两根轴的联轴器类零件",
+      "expected_part_ids": ["110021025401-J-CRB06-D65-NM"],
+      "query_type": "function",
+      "negative_part_ids": [],
+      "source": "真实目录 general 族（CRB06 联轴器型号语义）"
+    },
+    {
+      "query": "安装固定的板件",
+      "expected_part_ids": ["IMU108-300-010-0528"],
+      "query_type": "function",
+      "negative_part_ids": ["IMU108-300-023"],
+      "source": "真实目录 plate 族代表件（安装连接功能）"
+    },
+    {
+      "query": "630DTXT806-300-000 装配里的零件",
+      "expected_part_ids": ["630DTXT806-300-000"],
+      "query_type": "part_id",
+      "negative_part_ids": [],
+      "source": "真实目录装配体（complex 族）"
+    },
+    {
+      "query": "万鑫的减速机",
+      "expected_part_ids": ["万鑫 WVRB060005P2-B-50-70-M5-14-31.5", "万鑫 WVRB060010P2-50-70-M5-14-35"],
+      "query_type": "category",
+      "negative_part_ids": [],
+      "source": "I 组已确认孪生对（万鑫减速机两型号）"
+    },
+    {
+      "query": "钟铮的空调电机",
+      "expected_part_ids": ["钟铮 AB725"],
+      "query_type": "category",
+      "negative_part_ids": ["110031006401 AB725-10-prox-KJ-0528"],
+      "source": "I 组已确认孪生对（钟铮 AB725 ↔ 110031006401 AB725）"
+    }
+  ]
+}

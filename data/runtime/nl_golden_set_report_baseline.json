@@ -1,0 +1,85 @@
+{
+  "top_k": 10,
+  "query_count": 29,
+  "skipped": [],
+  "overall": {
+    "hybrid": {
+      "recall_at_k": 0.2414,
+      "mrr": 0.2118,
+      "negative_hit_rate": 0.0,
+      "query_count": 29
+    },
+    "semantic": {
+      "recall_at_k": 0.0345,
+      "mrr": 0.0069,
+      "negative_hit_rate": 0.0,
+      "query_count": 29
+    }
+  },
+  "by_query_type": {
+    "hybrid": {
+      "part_id": {
+        "recall_at_k": 0.8571,
+        "mrr": 0.8571,
+        "negative_hit_rate": 0.0,
+        "query_count": 7
+      },
+      "material": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 4
+      },
+      "category": {
+        "recall_at_k": 0.125,
+        "mrr": 0.0179,
+        "negative_hit_rate": 0.0,
+        "query_count": 8
+      },
+      "shape": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 4
+      },
+      "function": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 6
+      }
+    },
+    "semantic": {
+      "part_id": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 7
+      },
+      "material": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 4
+      },
+      "category": {
+        "recall_at_k": 0.125,
+        "mrr": 0.025,
+        "negative_hit_rate": 0.0,
+        "query_count": 8
+      },
+      "shape": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 4
+      },
+      "function": {
+        "recall_at_k": 0.0,
+        "mrr": 0.0,
+        "negative_hit_rate": 0.0,
+        "query_count": 6
+      }
+    }
+  }
+}
