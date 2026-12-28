@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from machining_unified.cad._native_lock import NATIVE_GEOMETRY_LOCK
+
 logger = logging.getLogger(__name__)
 
 # OCP 的具体符号在函数内惰性导入，以便未安装时仍能走文本摘要降级路径。
@@ -89,72 +91,78 @@ def _extract_with_ocp(step_path: Path) -> dict[str, Any]:
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
 
-    # OneShape 将 B-Rep 根节点展平后用于测量；下方 XCAF 函数会单独保留
-    # 装配文件的产品树事实。
-    reader = STEPControl_Reader()
-    status = reader.ReadFile(str(step_path))
-    if status != IFSelect_RetDone:
-        raise ValueError(f"STEP 文件读取失败，状态：{status}")
-    if reader.TransferRoots() == 0:
-        raise ValueError("STEP 文件没有可转换的几何根节点")
-    shape = reader.OneShape()
-    if shape.IsNull():
-        raise ValueError("STEP 文件转换后为空几何体")
+    # 2026-09-14 实测：OCP 不是线程安全的，O5 服务的同步路由跑在 Starlette
+    # 线程池里，同一 worker 进程内并发的 OCP 调用（比如上传大装配 STEP 的
+    # 同时又有人在浏览零件库触发缩略图/网格渲染）会直接崩掉整个进程——
+    # 不是可以用 try/except 拦截的 Python 异常。用 NATIVE_GEOMETRY_LOCK
+    # 把本函数体内所有 OCP 调用串行化，与 cad/visual.py 共用同一把锁。
+    with NATIVE_GEOMETRY_LOCK:
+        # OneShape 将 B-Rep 根节点展平后用于测量；下方 XCAF 函数会单独保留
+        # 装配文件的产品树事实。
+        reader = STEPControl_Reader()
+        status = reader.ReadFile(str(step_path))
+        if status != IFSelect_RetDone:
+            raise ValueError(f"STEP 文件读取失败，状态：{status}")
+        if reader.TransferRoots() == 0:
+            raise ValueError("STEP 文件没有可转换的几何根节点")
+        shape = reader.OneShape()
+        if shape.IsNull():
+            raise ValueError("STEP 文件转换后为空几何体")
 
-    box = Bnd_Box()
-    BRepBndLib.Add_s(shape, box)
-    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-    bbox = {
-        "x_min_mm": round(xmin, 4),
-        "y_min_mm": round(ymin, 4),
-        "z_min_mm": round(zmin, 4),
-        "x_max_mm": round(xmax, 4),
-        "y_max_mm": round(ymax, 4),
-        "z_max_mm": round(zmax, 4),
-        "length_x_mm": round(xmax - xmin, 4),
-        "length_y_mm": round(ymax - ymin, 4),
-        "length_z_mm": round(zmax - zmin, 4),
-    }
+        box = Bnd_Box()
+        BRepBndLib.Add_s(shape, box)
+        xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+        bbox = {
+            "x_min_mm": round(xmin, 4),
+            "y_min_mm": round(ymin, 4),
+            "z_min_mm": round(zmin, 4),
+            "x_max_mm": round(xmax, 4),
+            "y_max_mm": round(ymax, 4),
+            "z_max_mm": round(zmax, 4),
+            "length_x_mm": round(xmax - xmin, 4),
+            "length_y_mm": round(ymax - ymin, 4),
+            "length_z_mm": round(zmax - zmin, 4),
+        }
 
-    volume_mm3 = compute_volume_mm3(shape)
+        volume_mm3 = compute_volume_mm3(shape)
 
-    face_count = _count_subshapes(shape, TopAbs_FACE)
-    surface_types = {"cylinder": 0, "plane": 0, "other": 0}
-    cylindrical_radii_mm: list[float] = []
-    cylindrical_interfaces: list[dict[str, float | str]] = []
-    # 曲面方向可保留“内孔/外圆柱”的几何事实；它能作为接口证据，
-    # 但不能单独证明两个零件已经形成装配配合。
-    explorer = TopExp_Explorer(shape, TopAbs_FACE)
-    while explorer.More():
-        face = explorer.Current()
-        surface_type = BRepAdaptor_Surface(TopoDS.Face_s(face)).GetType()
-        if surface_type == GeomAbs_Cylinder:
-            surface_types["cylinder"] += 1
-            radius = round(BRepAdaptor_Surface(TopoDS.Face_s(face)).Cylinder().Radius(), 4)
-            cylindrical_radii_mm.append(radius)
-            orientation = TopoDS.Face_s(face).Orientation()
-            role = "outer" if orientation == TopAbs_FORWARD else "inner" if orientation == TopAbs_REVERSED else "unknown"
-            cylindrical_interfaces.append({"radius_mm": radius, "role": role})
-        elif surface_type == GeomAbs_Plane:
-            surface_types["plane"] += 1
-        else:
-            surface_types["other"] += 1
-        explorer.Next()
+        face_count = _count_subshapes(shape, TopAbs_FACE)
+        surface_types = {"cylinder": 0, "plane": 0, "other": 0}
+        cylindrical_radii_mm: list[float] = []
+        cylindrical_interfaces: list[dict[str, float | str]] = []
+        # 曲面方向可保留“内孔/外圆柱”的几何事实；它能作为接口证据，
+        # 但不能单独证明两个零件已经形成装配配合。
+        explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        while explorer.More():
+            face = explorer.Current()
+            surface_type = BRepAdaptor_Surface(TopoDS.Face_s(face)).GetType()
+            if surface_type == GeomAbs_Cylinder:
+                surface_types["cylinder"] += 1
+                radius = round(BRepAdaptor_Surface(TopoDS.Face_s(face)).Cylinder().Radius(), 4)
+                cylindrical_radii_mm.append(radius)
+                orientation = TopoDS.Face_s(face).Orientation()
+                role = "outer" if orientation == TopAbs_FORWARD else "inner" if orientation == TopAbs_REVERSED else "unknown"
+                cylindrical_interfaces.append({"radius_mm": radius, "role": role})
+            elif surface_type == GeomAbs_Plane:
+                surface_types["plane"] += 1
+            else:
+                surface_types["other"] += 1
+            explorer.Next()
 
-    return {
-        "parser": "OCP",
-        "units": "mm (STEP project convention)",
-        "solid_count": _count_subshapes(shape, TopAbs_SOLID),
-        "face_count": face_count,
-        "edge_count": _count_subshapes(shape, TopAbs_EDGE),
-        "vertex_count": _count_subshapes(shape, TopAbs_VERTEX),
-        "bounding_box": bbox,
-        "volume_mm3": volume_mm3,
-        "surface_types": surface_types,
-        "cylindrical_radii_mm": sorted(set(cylindrical_radii_mm)),
-        "cylindrical_interfaces": cylindrical_interfaces,
-        "geometry_confidence": "high",
-    }
+        return {
+            "parser": "OCP",
+            "units": "mm (STEP project convention)",
+            "solid_count": _count_subshapes(shape, TopAbs_SOLID),
+            "face_count": face_count,
+            "edge_count": _count_subshapes(shape, TopAbs_EDGE),
+            "vertex_count": _count_subshapes(shape, TopAbs_VERTEX),
+            "bounding_box": bbox,
+            "volume_mm3": volume_mm3,
+            "surface_types": surface_types,
+            "cylindrical_radii_mm": sorted(set(cylindrical_radii_mm)),
+            "cylindrical_interfaces": cylindrical_interfaces,
+            "geometry_confidence": "high",
+        }
 
 
 def _extract_step_text_summary(step_path: Path) -> dict[str, Any]:
@@ -172,26 +180,28 @@ def _extract_step_text_summary(step_path: Path) -> dict[str, Any]:
 def _extract_xcaf_assembly_metadata(step_path: Path) -> dict[str, Any]:
     """Read STEP product structure without flattening it into a single B-Rep shape."""
     try:
-        from OCP.STEPCAFControl import STEPCAFControl_Reader
-        from OCP.TCollection import TCollection_ExtendedString
-        from OCP.TDF import TDF_LabelSequence
-        from OCP.TDocStd import TDocStd_Document
-        from OCP.XCAFApp import XCAFApp_Application
-        from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+        # 同函数体内所有 OCP 调用共享 _extract_with_ocp 那把锁的理由：见该函数注释。
+        with NATIVE_GEOMETRY_LOCK:
+            from OCP.STEPCAFControl import STEPCAFControl_Reader
+            from OCP.TCollection import TCollection_ExtendedString
+            from OCP.TDF import TDF_LabelSequence
+            from OCP.TDocStd import TDocStd_Document
+            from OCP.XCAFApp import XCAFApp_Application
+            from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-        # B-Rep 提取会丢失层级；XCAF 提供自由形状与装配根数量，
-        # 不会把展平后的几何体错误当成装配树。
-        application = XCAFApp_Application.GetApplication_s()
-        document = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
-        application.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), document)
-        reader = STEPCAFControl_Reader()
-        if not reader.ReadFile(str(step_path)) or not reader.Transfer(document):
-            return {"available": False, "reason": "STEP XCAF transfer failed"}
-        tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
-        roots = TDF_LabelSequence()
-        tool.GetFreeShapes(roots)
-        assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
-        return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
+            # B-Rep 提取会丢失层级；XCAF 提供自由形状与装配根数量，
+            # 不会把展平后的几何体错误当成装配树。
+            application = XCAFApp_Application.GetApplication_s()
+            document = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+            application.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), document)
+            reader = STEPCAFControl_Reader()
+            if not reader.ReadFile(str(step_path)) or not reader.Transfer(document):
+                return {"available": False, "reason": "STEP XCAF transfer failed"}
+            tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
+            roots = TDF_LabelSequence()
+            tool.GetFreeShapes(roots)
+            assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
+            return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
     except (ImportError, OSError, ValueError, RuntimeError, Standard_Failure) as error:
         # 产品树读取失败不影响 B-Rep 几何事实，记录原因即可继续。
         logger.debug("STEP 产品树读取失败", extra={"source_file": str(step_path), "reason": str(error)})

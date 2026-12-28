@@ -31,6 +31,9 @@ fastapi==0.141.1
 # STEP/B-Rep 几何解析（OCP 命名空间由二进制绑定提供）
 cadquery-ocp==7.9.3.1.1
 
+# Text-to-CAD 参数化 B-Rep 建模引擎（参考 earthtojake/text-to-cad）
+build123d==0.15.0
+
 # 目录浏览缩略图的离屏 3D 渲染（真正的 z-buffer 光栅化，取代早期手写的
 # PIL 三角形画家算法）。此前只是 cadquery-ocp 的间接依赖，未被直接
 # import；现在 cad/visual.py 直接用它，改为显式声明，版本与 cadquery-ocp

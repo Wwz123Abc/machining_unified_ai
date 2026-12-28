@@ -1,0 +1,1132 @@
+"""Text-to-CAD 会话与业务编排服务（整合 Pillar 1~5 全套工程能力）。
+
+职责：
+- 管理会话目录（data/runtime/text_to_cad/{session_id}/），多 worker 进程共享磁盘状态；
+- 编排「国标知识库 RAG -> LLM 生成 -> 常驻热核沙箱 -> 语法/隐性断体自愈 -> DFM 体检」闭环；
+- 支持参数滑块快速重算、代码直接编辑重跑、版本快照一键回退、会话历史列表与删除；
+- 支持 STEP / STL / 按需 DXF / 按需四视图工程图 SVG / .py 导出；
+- 联动现有 ``services/model_search.search_by_step`` 零件库查重，以及一键归档 STEP 到样本库。
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from machining_unified.config.paths import CAD_SAMPLES_DIR, PROJECT_ROOT, TEXT_TO_CAD_DIR
+from machining_unified.services.model_search import search_by_step
+from machining_unified.text_to_cad.dfm import evaluate_dfm, is_assembly_intent
+from machining_unified.text_to_cad.generator import (
+    generate_cad_code,
+    list_available_models,
+    repair_cad_code,
+    resolve_model_config,
+)
+from machining_unified.text_to_cad.sandbox import (
+    SandboxResult,
+    execute_cad_script,
+    export_drawing_svg_on_demand,
+    export_dxf_on_demand,
+    render_inspection_png_on_demand,
+)
+from machining_unified.text_to_cad.telemetry import record_audit_event, summarize_metrics
+from machining_unified.text_to_cad.templates import get_template, list_templates
+from machining_unified.text_to_cad.visual_critic import critique_four_view_png, get_vlm_status
+
+logger = logging.getLogger(__name__)
+
+MAX_REPAIR_ATTEMPTS = 2
+_MAX_VERSIONS = 30
+_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+_SAFE_PART_NAME_RE = re.compile(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+")
+
+
+def _session_dir(session_id: str) -> Path:
+    if not _SESSION_ID_RE.match(session_id):
+        raise ValueError(f"非法的会话 ID：{session_id!r}")
+    return TEXT_TO_CAD_DIR / session_id
+
+
+def _session_meta_path(session_id: str) -> Path:
+    return _session_dir(session_id) / "session.json"
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(suffix=".json", dir=path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _record_version(session: dict[str, Any], note: str) -> None:
+    """记录一次成功编译的版本快照，支持后续一键回退（Pillar 5）。"""
+    versions: list[dict[str, Any]] = list(session.get("versions") or [])
+    next_ver = (versions[-1]["version"] + 1) if versions else 1
+    versions.append(
+        {
+            "version": next_ver,
+            "timestamp": time.time(),
+            "note": note[:80],
+            "code": session.get("code") or "",
+            "resolved_params": dict(session.get("resolved_params") or {}),
+            "bbox_mm": dict((session.get("metrics") or {}).get("bbox_mm") or {}),
+            "model_id": session.get("model_id"),
+            "dfm_score": (session.get("dfm") or {}).get("score"),
+        }
+    )
+    session["versions"] = versions[-_MAX_VERSIONS:]
+    session["current_version"] = next_ver
+
+
+def _write_build_manifest(
+    session_id: str,
+    session: dict[str, Any],
+    build_key: str = "",
+    cache_hit: bool = False,
+) -> dict[str, Any]:
+    """生成工业级可追溯 build_manifest.json（第 6 层：参数、脚本 SHA-256、物性、BRepCheck 与 DFM）。"""
+    code = str(session.get("code") or "")
+    metrics = dict(session.get("metrics") or {})
+    vol_cm3 = float(metrics.get("volume_mm3") or 0.0) / 1000.0
+    manifest: dict[str, Any] = {
+        "schema_version": "1.0",
+        "session_id": session_id,
+        "part_name": str(session.get("title") or f"cad_{session_id}"),
+        "current_version": session.get("current_version", 1),
+        "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "script_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "build_key": build_key,
+        "cache_hit": cache_hit,
+        "model_id": session.get("model_id"),
+        "kb_tags": list(session.get("kb_tags") or []),
+        "attempts": session.get("attempts", 1),
+        "resolved_params": dict(session.get("resolved_params") or {}),
+        "geometry_verification": {
+            "unit": metrics.get("unit", "MM"),
+            "part_label": metrics.get("part_label"),
+            "brep_valid": bool(metrics.get("is_valid", False)),
+            "unified_same_domain": bool(metrics.get("unified_same_domain", False)),
+            "faces_before_clean": metrics.get("faces_before_clean"),
+            "faces_after_clean": metrics.get("faces"),
+            "solids": metrics.get("solids"),
+            "edges": metrics.get("edges"),
+            "bbox_mm": metrics.get("bbox_mm"),
+            "volume_mm3": metrics.get("volume_mm3"),
+            "surface_area_mm2": metrics.get("surface_area_mm2"),
+            "center_of_mass_mm": metrics.get("center_of_mass_mm"),
+        },
+        "mass_estimates_g": {
+            "steel_45": round(vol_cm3 * 7.85, 2),
+            "al_6061": round(vol_cm3 * 2.70, 2),
+            "ss_304": round(vol_cm3 * 7.93, 2),
+        },
+        "build_id": session.get("build_id"),
+        "confirmed_build_id": session.get("confirmed_build_id"),
+        "dfm_report": session.get("dfm"),
+        "visual_audit": session.get("visual_audit"),
+    }
+    _write_json_atomic(_session_dir(session_id) / "build_manifest.json", manifest)
+    return manifest
+
+
+def get_engine_status() -> dict[str, Any]:
+    """返回 Text-to-CAD 引擎与可选多模型状态（仅查包元数据，不在主进程加载 nanocct 原生库）。"""
+    import importlib.metadata as importlib_metadata
+
+    try:
+        build123d_version: str | None = importlib_metadata.version("build123d")
+    except importlib_metadata.PackageNotFoundError:
+        build123d_version = None
+
+    default_cfg = resolve_model_config(None)
+    models = list_available_models()
+    vlm = get_vlm_status()
+    return {
+        "build123d_ready": build123d_version is not None,
+        "build123d_version": build123d_version,
+        "warm_worker": True,
+        "vlm_visual_critic": vlm["configured"],
+        "vlm_model": vlm["model"],
+        "industrial_pipeline": {
+            "unify_same_domain": True,
+            "xcaf_step_unit": "MM",
+            "brep_cache": True,
+            "build_manifest": True,
+        },
+        "llm_configured": any(m["configured"] for m in models),
+        "llm_model": default_cfg.id if default_cfg.configured else None,
+        "models": models,
+        "template_count": len(list_templates()),
+    }
+
+
+def _load_session(session_id: str) -> dict[str, Any]:
+    meta_path = _session_meta_path(session_id)
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"未找到建模会话：{session_id}")
+    return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def _save_session(session_id: str, session: dict[str, Any]) -> None:
+    sdir = _session_dir(session_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    if session.get("code"):
+        (sdir / "model.py").write_text(str(session["code"]), encoding="utf-8")
+    session["updated_at"] = time.time()
+    _write_json_atomic(_session_meta_path(session_id), session)
+
+
+def _attach_mesh(session_id: str, session: dict[str, Any], mesh: dict[str, Any] | None = None) -> dict[str, Any]:
+    out = dict(session)
+    # 过滤旧版历史会话中残留的模板自动引导话术
+    if isinstance(out.get("history"), list):
+        out["history"] = [
+            h
+            for h in out["history"]
+            if not (
+                h.get("role") == "assistant"
+                and str(h.get("content") or "").startswith("已加载内置参数化模板「")
+            )
+        ]
+    # 版本列表对外只返回轻量摘要（不含全量代码），减少响应体积
+    raw_versions = list(session.get("versions") or [])
+    out["versions"] = [
+        {
+            "version": v["version"],
+            "timestamp": v.get("timestamp"),
+            "note": v.get("note", ""),
+            "bbox_mm": v.get("bbox_mm") or {},
+            "model_id": v.get("model_id"),
+            "dfm_score": v.get("dfm_score"),
+        }
+        for v in raw_versions
+    ]
+    if mesh is not None:
+        out["mesh"] = mesh
+    elif not str(session.get("code") or "").strip():
+        # 从未验收成功的会话（首次生成失败）不读取任何残留 mesh.json，返回空预览
+        out["mesh"] = None
+    else:
+        mesh_path = _session_dir(session_id) / "mesh.json"
+        out["mesh"] = json.loads(mesh_path.read_text(encoding="utf-8")) if mesh_path.is_file() else None
+    return out
+
+
+def list_sessions(limit: int = 30) -> list[dict[str, Any]]:
+    """按最近更新时间倒序列出历史建模会话摘要（Pillar 5）。"""
+    if not TEXT_TO_CAD_DIR.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for meta_path in TEXT_TO_CAD_DIR.glob("*/session.json"):
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            items.append(
+                {
+                    "session_id": data.get("session_id") or meta_path.parent.name,
+                    "title": data.get("title") or "未命名模型",
+                    "model_id": data.get("model_id"),
+                    "bbox_mm": (data.get("metrics") or {}).get("bbox_mm"),
+                    "dfm_score": (data.get("dfm") or {}).get("score"),
+                    "version_count": len(data.get("versions") or []),
+                    "updated_at": float(data.get("updated_at") or meta_path.stat().st_mtime),
+                }
+            )
+        except Exception:
+            continue
+    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    return items[:limit]
+
+
+def delete_session(session_id: str) -> bool:
+    """删除指定建模会话及其产物目录。"""
+    sdir = _session_dir(session_id)
+    if not sdir.is_dir():
+        raise FileNotFoundError(f"未找到建模会话：{session_id}")
+    shutil.rmtree(sdir, ignore_errors=True)
+    return True
+
+
+def get_session(session_id: str) -> dict[str, Any]:
+    session = _load_session(session_id)
+    if not session.get("dfm") and session.get("metrics"):
+        session["dfm"] = evaluate_dfm(session["metrics"], prompt=session.get("title"))
+    return _attach_mesh(session_id, session)
+
+
+def create_from_template(template_id: str) -> dict[str, Any]:
+    """从内置参数化模板创建会话并立即在常驻热核沙箱中编译出 3D 模型与 DFM 体检。"""
+    tpl = get_template(template_id)
+    if tpl is None:
+        raise FileNotFoundError(f"未找到模板：{template_id}")
+
+    session_id = uuid.uuid4().hex[:12]
+    sdir = _session_dir(session_id)
+    run = execute_cad_script(tpl.code, output_dir=sdir, part_name=tpl.name)
+    if not run.ok:
+        raise RuntimeError(f"模板 {tpl.name} 编译失败：{run.error}")
+
+    dfm = evaluate_dfm(run.metrics, prompt=tpl.name)
+    build_id = f"b1_{(run.build_key or session_id)[:8]}"
+    session: dict[str, Any] = {
+        "session_id": session_id,
+        "title": tpl.name,
+        "code": tpl.code,
+        "draft_code": tpl.code,
+        "build_id": build_id,
+        "build_key": run.build_key,
+        "materialized_build_key": run.build_key,
+        "confirmed_build_id": None,
+        "preview_synced": True,
+        "params_schema": run.params_schema,
+        "resolved_params": run.resolved_params,
+        "metrics": run.metrics,
+        "dfm": dfm,
+        "kb_tags": [],
+        "exports": run.exports,
+        "build_ms": round(run.elapsed_ms, 1),
+        "cache_hit": run.cache_hit,
+        "attempts": 1,
+        "error": None,
+        "versions": [],
+        "history": [],
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    _record_version(session, f"加载模板：{tpl.name}")
+    _save_session(session_id, session)
+    _write_build_manifest(session_id, session, build_key=run.build_key, cache_hit=run.cache_hit)
+    record_audit_event("template", session_id=session_id, ok=True, build_ms=run.elapsed_ms, dfm_score=dfm["score"])
+    return _attach_mesh(session_id, session, mesh=run.mesh)
+
+
+def _check_geometry_integrity(res: SandboxResult, *, allow_multi_solid: bool = True) -> str | None:
+    """工业级几何体检门禁：拦截执行失败或代码未崩溃但几何异常的隐性错图（空实体、悬空分离实体、无效拓扑）。"""
+    if not res.ok:
+        return res.error or "建模脚本执行失败"
+    solids = int((res.metrics or {}).get("solids") or 0)
+    if solids == 0:
+        return "生成的几何体不包含有效封闭实体（solids=0），请确保返回完整 3D Solid/Part。"
+    if solids > 1 and not allow_multi_solid:
+        return (
+            f"检测到生成的模型包含 {solids} 个分离的悬空实体，但需求是单个零件。"
+            "请确保所有加强筋、凸台或子特征与主体有至少 0.5mm 重叠融合，最终合并为单一实体（solids=1）。"
+        )
+    if not bool((res.metrics or {}).get("is_valid", True)):
+        return "生成的 B-Rep 实体未通过 OpenCASCADE 有效性检验（可能存在自相交或非法倒角），请简化倒角/布尔运算。"
+    return None
+
+
+def _tag_inspection_png(sdir: Path, build_key: str | None) -> None:
+    """记录当前四视图审图 PNG 所属的 build_key，防止缓存切换或重算后误用旧图。"""
+    key_file = sdir / ".inspection_4view.key"
+    if build_key:
+        try:
+            key_file.write_text(str(build_key), encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        key_file.unlink(missing_ok=True)
+
+
+def _read_inspection_png_key(sdir: Path) -> str | None:
+    key_file = sdir / ".inspection_4view.key"
+    if not key_file.is_file():
+        return None
+    try:
+        return key_file.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _commit_candidate_artifacts(
+    staging_dir: Path,
+    target_dir: Path,
+    *,
+    preview_only: bool = False,
+    cache_hit: bool = False,
+) -> None:
+    """将验收通过的候选目录产物一次性提交到会话目录，避免失败尝试污染已验收模型与预览网格。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    # 清除上一版本的衍生缓存文件
+    for stale in ("model.dxf", "drawing.svg", "inspection_4view.png", ".inspection_4view.key"):
+        (target_dir / stale).unlink(missing_ok=True)
+    if preview_only and not cache_hit:
+        for stale in ("model.step", "model.stl", "model.brep"):
+            (target_dir / stale).unlink(missing_ok=True)
+    for fname in (
+        "model.step",
+        "model.stl",
+        "model.brep",
+        "mesh.json",
+        "inspection_4view.png",
+        ".inspection_4view.key",
+    ):
+        src = staging_dir / fname
+        if src.is_file():
+            shutil.copy2(src, target_dir / fname)
+
+
+def _bind_visual_audit_key(
+    visual_audit: dict[str, Any] | None,
+    build_key: str | None,
+) -> dict[str, Any] | None:
+    if not isinstance(visual_audit, dict):
+        return None
+    out = dict(visual_audit)
+    if build_key:
+        out["build_key"] = build_key
+    return out
+
+
+def _keep_matching_visual_audit(
+    existing_audit: Any,
+    build_key: str | None,
+) -> dict[str, Any] | None:
+    """仅当已有审图结论明确归属当前 build_key 时保留，否则清空，避免新模型沿用旧分数。"""
+    if not isinstance(existing_audit, dict):
+        return None
+    if build_key and existing_audit.get("build_key") == build_key:
+        return existing_audit
+    return None
+
+
+def _run_generate_repair_loop(
+    *,
+    session_id: str,
+    part_title: str,
+    clean_prompt: str,
+    used_model_id: str,
+    initial_code: str,
+    sdir: Path,
+    vlm_enabled: bool,
+    vlm_model_name: str,
+    assembly_expected: bool,
+    notify: Any,
+) -> tuple[str, SandboxResult, int, list[str], dict[str, Any] | None, str | None]:
+    """统一「执行 -> 几何与视觉验收 -> 自动纠错」闭环：保证末轮结果必过验收，且修复异常不会消除已确认缺陷。"""
+    code = initial_code
+    attempts = 1
+    run: SandboxResult = execute_cad_script(
+        code,
+        output_dir=sdir,
+        part_name=part_title,
+        render_inspection_png=vlm_enabled,
+    )
+    repair_notes: list[str] = []
+    visual_audit: dict[str, Any] | None = None
+    final_defect: str | None = None
+
+    while True:
+        visual_audit = None
+        defect = _check_geometry_integrity(run, allow_multi_solid=assembly_expected)
+        if run.ok and defect is None and vlm_enabled:
+            notify("vlm", f"编译通过，正在调用视觉大模型（{vlm_model_name}）进行四视图看图验收...")
+            png_path = sdir / "inspection_4view.png"
+            if not png_path.is_file():
+                try:
+                    render_inspection_png_on_demand(
+                        code,
+                        output_dir=sdir,
+                        params=run.resolved_params,
+                        part_name=part_title,
+                    )
+                except Exception:
+                    logger.warning("按需渲染四视图审图 PNG 失败", exc_info=True)
+            if png_path.is_file():
+                _tag_inspection_png(sdir, run.build_key)
+            visual_audit = critique_four_view_png(png_path, clean_prompt, run.metrics)
+            if visual_audit.get("enabled") and visual_audit.get("approved") is False:
+                issues_list = [str(x).strip() for x in (visual_audit.get("issues") or []) if str(x).strip()]
+                reason = (
+                    "；".join(issues_list)
+                    if issues_list
+                    else str(visual_audit.get("summary") or "视觉模型判定模型与需求不符")
+                )
+                defect = f"视觉审图未通过：{reason}"
+
+        final_defect = defect
+        if run.ok and final_defect is None:
+            break
+        if attempts > MAX_REPAIR_ATTEMPTS:
+            break
+
+        err_reason = final_defect or run.error or "未知几何错误"
+        tb_text = run.traceback or err_reason
+        logger.info(
+            "Text-to-CAD 触发自动几何纠错",
+            extra={"session_id": session_id, "attempt": attempts, "model_id": used_model_id, "error": err_reason},
+        )
+        notify("repair", f"检测到几何/编译问题，正在进行第 {attempts} 次自动纠错...")
+        attempts += 1
+        try:
+            fix_summary, fixed_code = repair_cad_code(
+                original_prompt=clean_prompt,
+                failed_code=code,
+                error=err_reason,
+                tb=tb_text,
+                model_id=used_model_id,
+            )
+            code = fixed_code
+            repair_notes.append(fix_summary)
+            run = execute_cad_script(
+                code,
+                output_dir=sdir,
+                part_name=part_title,
+                render_inspection_png=vlm_enabled,
+            )
+        except Exception as repair_exc:  # noqa: BLE001 - LLM 外部边界
+            logger.exception("Text-to-CAD 自动修复调用失败")
+            repair_notes.append(f"自动修复失败：{repair_exc}")
+            final_defect = f"{err_reason}（自动修复调用失败：{repair_exc}）"
+            break
+
+    return code, run, attempts, repair_notes, visual_audit, final_defect
+
+
+def generate_or_refine(
+    prompt: str,
+    session_id: str | None = None,
+    model_id: str | None = None,
+    emit: Any = None,
+) -> dict[str, Any]:
+    """自然语言生成新模型，或在已有会话基础上多轮迭代修改（支持 SSE 进度回调、国标 RAG 与三层自愈）。"""
+    def _notify(stage: str, message: str, **extra: Any) -> None:
+        if callable(emit):
+            emit({"stage": stage, "message": message, **extra})
+
+    clean_prompt = prompt.strip()
+    if not clean_prompt:
+        raise ValueError("请输入零件建模描述")
+
+    if session_id:
+        session = _load_session(session_id)
+    else:
+        session_id = uuid.uuid4().hex[:12]
+        session = {
+            "session_id": session_id,
+            "title": clean_prompt[:28],
+            "code": "",
+            "params_schema": [],
+            "resolved_params": {},
+            "metrics": {},
+            "dfm": None,
+            "kb_tags": [],
+            "exports": {},
+            "build_ms": 0.0,
+            "attempts": 0,
+            "error": None,
+            "versions": [],
+            "history": [],
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+
+    sdir = _session_dir(session_id)
+    _notify("kb", "正在检索国标工程知识库与高阶特征库...")
+    llm_started = time.perf_counter()
+
+    def _on_llm_progress(code_chars: int, reasoning_chars: int) -> None:
+        if reasoning_chars > 0 and code_chars == 0:
+            _notify("llm", f"推理模型深度空间推演中（已思考 {reasoning_chars} 字）...", chars=reasoning_chars)
+        else:
+            _notify("llm", f"正在生成参数化 build123d 代码（已输出 {code_chars} 字）...", chars=code_chars)
+
+    gen_kwargs: dict[str, Any] = {
+        "prompt": clean_prompt,
+        "history": session.get("history") or [],
+        "current_code": session.get("code") or None,
+        "current_params": session.get("resolved_params") or None,
+        "model_id": model_id,
+    }
+    if callable(emit):
+        gen_kwargs["on_progress"] = _on_llm_progress
+    summary, code, used_model_id, kb_tags, token_usage = generate_cad_code(**gen_kwargs)
+    llm_ms = (time.perf_counter() - llm_started) * 1000.0
+    _notify("compile", "代码已生成，正在热核沙箱编译与拓扑清洗（UnifySameDomain + ShapeFix）...")
+
+    vlm_cfg = get_vlm_status()
+    vlm_enabled = bool(vlm_cfg.get("configured"))
+    vlm_model_name = str(vlm_cfg.get("model") or "VLM")
+    part_title = str(session.get("title") or clean_prompt[:28])
+    assembly_expected = is_assembly_intent(clean_prompt) or is_assembly_intent(session.get("title"))
+    with tempfile.TemporaryDirectory(prefix="t2c_gen_stage_") as stage_tmp:
+        staging_dir = Path(stage_tmp)
+        code, run, attempts, repair_notes, visual_audit, final_defect = _run_generate_repair_loop(
+            session_id=session_id,
+            part_title=part_title,
+            clean_prompt=clean_prompt,
+            used_model_id=used_model_id,
+            initial_code=code,
+            sdir=staging_dir,
+            vlm_enabled=vlm_enabled,
+            vlm_model_name=vlm_model_name,
+            assembly_expected=assembly_expected,
+            notify=_notify,
+        )
+
+        now = time.time()
+        history: list[dict[str, Any]] = list(session.get("history") or [])
+        history.append({"role": "user", "content": clean_prompt, "timestamp": now})
+
+        if run.ok and final_defect is None:
+            _commit_candidate_artifacts(staging_dir, sdir, preview_only=False, cache_hit=run.cache_hit)
+            dfm = evaluate_dfm(run.metrics, prompt=f"{session.get('title', '')} {clean_prompt}")
+            assistant_msg = summary
+            if kb_tags:
+                assistant_msg += f"\n（已参考国标/模板知识：{'、'.join(kb_tags)}）"
+            bound_audit = _bind_visual_audit_key(visual_audit, run.build_key)
+            if bound_audit and bound_audit.get("enabled") and bound_audit.get("score") is not None:
+                assistant_msg += f"\n（四视图视觉验收：{bound_audit['score']} 分 · {bound_audit.get('summary', '')}）"
+            if attempts > 1:
+                assistant_msg += f"\n（经过 {attempts - 1} 次自动几何纠错后已通过编译与体检）"
+            history.append({"role": "assistant", "content": assistant_msg, "timestamp": time.time()})
+            next_ver_num = len(session.get("versions") or []) + 1
+            build_id = f"b{next_ver_num}_{(run.build_key or session_id)[:8]}"
+            if (sdir / "inspection_4view.png").is_file():
+                _tag_inspection_png(sdir, run.build_key)
+            session.update(
+                {
+                    "code": code,
+                    "draft_code": code,
+                    "build_id": build_id,
+                    "build_key": run.build_key,
+                    "materialized_build_key": run.build_key,
+                    "preview_synced": True,
+                    "model_id": used_model_id,
+                    "kb_tags": kb_tags,
+                    "params_schema": run.params_schema,
+                    "resolved_params": run.resolved_params,
+                    "metrics": run.metrics,
+                    "dfm": dfm,
+                    "visual_audit": bound_audit,
+                    "exports": run.exports,
+                    "build_ms": round(run.elapsed_ms, 1),
+                    "cache_hit": run.cache_hit,
+                    "attempts": attempts,
+                    "error": None,
+                    "history": history,
+                }
+            )
+            _record_version(session, f"对话：{clean_prompt[:32]}")
+            _save_session(session_id, session)
+            _write_build_manifest(session_id, session, build_key=run.build_key, cache_hit=run.cache_hit)
+            record_audit_event(
+                "generate",
+                session_id=session_id,
+                model_id=used_model_id,
+                ok=True,
+                attempts=attempts,
+                build_ms=run.elapsed_ms,
+                llm_ms=llm_ms,
+                prompt_tokens=token_usage.get("prompt", 0),
+                completion_tokens=token_usage.get("completion", 0),
+                dfm_score=dfm["score"],
+            )
+            return _attach_mesh(session_id, session, mesh=run.mesh)
+
+    err_msg = final_defect or run.error or "建模脚本执行失败"
+    history.append(
+        {
+            "role": "assistant",
+            "content": f"生成的代码经过 {attempts} 次尝试仍未通过几何编译：{err_msg}\n您可以简化描述重试，或在右侧「参数化代码」标签页手动修改后点击运行。",
+            "timestamp": time.time(),
+            "is_error": True,
+        }
+    )
+    # 候选目录已自动丢弃，sdir 中上一次成功构建的 mesh.json/model.step/model.stl 完好无损；
+    # 仅更新 draft_code 与 error，绝不覆盖上一次成功构建的 code/metrics/build_id/build_key
+    session.update(
+        {
+            "draft_code": code,
+            "model_id": used_model_id,
+            "kb_tags": kb_tags,
+            "build_ms": round(run.elapsed_ms, 1),
+            "attempts": attempts,
+            "error": err_msg,
+            "history": history,
+        }
+    )
+    _save_session(session_id, session)
+    record_audit_event(
+        "generate",
+        session_id=session_id,
+        model_id=used_model_id,
+        ok=False,
+        attempts=attempts,
+        build_ms=run.elapsed_ms,
+        llm_ms=llm_ms,
+        prompt_tokens=token_usage.get("prompt", 0),
+        completion_tokens=token_usage.get("completion", 0),
+        error=err_msg,
+    )
+    return _attach_mesh(session_id, session)
+
+
+def rebuild_session(
+    session_id: str,
+    params: dict[str, Any] | None = None,
+    code: str | None = None,
+    preview_only: bool = False,
+) -> dict[str, Any]:
+    """不调用 LLM，直接按新参数或手工修改后的代码在常驻热核沙箱中重新编译模型（支持预览/精算分离）。"""
+    session = _load_session(session_id)
+    code_changed = bool(code is not None and code.strip() and code.strip() != str(session.get("code") or "").strip())
+    target_code = code if (code is not None and code.strip()) else str(session.get("code") or "")
+    if not target_code.strip():
+        raise ValueError("当前会话没有可执行的建模代码")
+
+    sdir = _session_dir(session_id)
+    target_params = params if params is not None else dict(session.get("resolved_params") or {})
+    with tempfile.TemporaryDirectory(prefix="t2c_rebuild_stage_") as stage_tmp:
+        staging_dir = Path(stage_tmp)
+        run = execute_cad_script(
+            target_code,
+            output_dir=staging_dir,
+            params=target_params,
+            part_name=str(session.get("title") or f"cad_{session_id}"),
+            preview_only=preview_only,
+        )
+
+        geo_err = _check_geometry_integrity(run, allow_multi_solid=True)
+        if geo_err is not None:
+            # 候选目录直接丢弃，sdir 中上一次成功构建的网格与导出文件完好无损
+            session["draft_code"] = target_code
+            session["error"] = geo_err
+            session["build_ms"] = round(run.elapsed_ms, 1)
+            _save_session(session_id, session)
+            raise RuntimeError(geo_err)
+
+        _commit_candidate_artifacts(staging_dir, sdir, preview_only=preview_only, cache_hit=run.cache_hit)
+
+    dfm = evaluate_dfm(run.metrics, prompt=session.get("title"))
+    exports_state = dict(run.exports)
+    if preview_only:
+        # 预览模式跳过磁盘 STEP/STL 写出，但点击下载/归档/找相似时会自动按需补算，保持前端按钮可点击
+        exports_state["step"] = True
+        exports_state["stl"] = True
+        exports_state["deferred"] = True
+    ver_num = int(session.get("current_version") or len(session.get("versions") or []) or 1) + (1 if code_changed else 0)
+    build_id = f"b{ver_num}_{(run.build_key or session_id)[:8]}"
+    materialized_key = None if preview_only and not run.cache_hit else run.build_key
+    session.update(
+        {
+            "code": target_code,
+            "draft_code": target_code,
+            "build_id": build_id,
+            "build_key": run.build_key,
+            "materialized_build_key": materialized_key,
+            "preview_synced": not preview_only or run.cache_hit,
+            "params_schema": run.params_schema,
+            "resolved_params": run.resolved_params,
+            "metrics": run.metrics,
+            "dfm": dfm,
+            "visual_audit": _keep_matching_visual_audit(session.get("visual_audit"), run.build_key),
+            "exports": exports_state,
+            "build_ms": round(run.elapsed_ms, 1),
+            "cache_hit": run.cache_hit,
+            "error": None,
+        }
+    )
+    if code_changed:
+        _record_version(session, "手工编辑代码运行")
+    _save_session(session_id, session)
+    _write_build_manifest(session_id, session, build_key=run.build_key, cache_hit=run.cache_hit)
+    record_audit_event("rebuild", session_id=session_id, ok=True, build_ms=run.elapsed_ms, dfm_score=dfm["score"])
+    return _attach_mesh(session_id, session, mesh=run.mesh)
+
+
+def revert_session_version(session_id: str, version: int) -> dict[str, Any]:
+    """一键回退到指定历史版本并重新编译（Pillar 5）。"""
+    session = _load_session(session_id)
+    versions = list(session.get("versions") or [])
+    target = next((v for v in versions if int(v.get("version", -1)) == int(version)), None)
+    if target is None:
+        raise FileNotFoundError(f"未找到版本 v{version}")
+
+    target_code = str(target.get("code") or "")
+    target_params = dict(target.get("resolved_params") or {})
+    sdir = _session_dir(session_id)
+    with tempfile.TemporaryDirectory(prefix="t2c_revert_stage_") as stage_tmp:
+        staging_dir = Path(stage_tmp)
+        run = execute_cad_script(
+            target_code,
+            output_dir=staging_dir,
+            params=target_params,
+            part_name=str(session.get("title") or f"cad_{session_id}"),
+        )
+        geo_err = _check_geometry_integrity(run, allow_multi_solid=True)
+        if geo_err is not None:
+            raise RuntimeError(f"回退版本 v{version} 编译失败：{geo_err}")
+        _commit_candidate_artifacts(staging_dir, sdir, preview_only=False, cache_hit=run.cache_hit)
+
+    dfm = evaluate_dfm(run.metrics, prompt=session.get("title"))
+    build_id = f"b{int(version)}_{(run.build_key or session_id)[:8]}"
+    session.update(
+        {
+            "code": target_code,
+            "draft_code": target_code,
+            "build_id": build_id,
+            "build_key": run.build_key,
+            "materialized_build_key": run.build_key,
+            "preview_synced": True,
+            "params_schema": run.params_schema,
+            "resolved_params": run.resolved_params,
+            "metrics": run.metrics,
+            "dfm": dfm,
+            "visual_audit": _keep_matching_visual_audit(session.get("visual_audit"), run.build_key),
+            "exports": run.exports,
+            "build_ms": round(run.elapsed_ms, 1),
+            "cache_hit": run.cache_hit,
+            "error": None,
+            "current_version": int(version),
+        }
+    )
+    _save_session(session_id, session)
+    _write_build_manifest(session_id, session, build_key=run.build_key, cache_hit=run.cache_hit)
+    return _attach_mesh(session_id, session, mesh=run.mesh)
+
+
+def _ensure_materialized_exports(session_id: str, session: dict[str, Any]) -> None:
+    """核对会话已通过验收且磁盘 STEP/STL 归属当前成功 build_key；无成功版本时明确拒绝导出。"""
+    code = str(session.get("code") or "")
+    if not code.strip():
+        raise FileNotFoundError(f"会话 {session_id} 尚未通过验收，无法导出或归档模型文件")
+
+    sdir = _session_dir(session_id)
+    expected_key = session.get("build_key")
+    materialized_key = session.get("materialized_build_key")
+    files_exist = (sdir / "model.step").is_file() and (sdir / "model.stl").is_file()
+    # 兼容历史有效旧会话（有成功 code 但缺少 build_key 字段时，若磁盘文件存在则放行）
+    key_matches = bool(expected_key and materialized_key == expected_key) or (expected_key is None and files_exist)
+    if files_exist and key_matches:
+        return
+
+    params = dict(session.get("resolved_params") or {})
+    run = execute_cad_script(
+        code,
+        output_dir=sdir,
+        params=params,
+        part_name=str(session.get("title") or f"cad_{session_id}"),
+        preview_only=False,
+    )
+    geo_err = _check_geometry_integrity(run, allow_multi_solid=True)
+    if geo_err is not None:
+        raise RuntimeError(f"导出精确 STEP/STL 失败：{geo_err}")
+    session["build_key"] = run.build_key
+    session["materialized_build_key"] = run.build_key
+    session["preview_synced"] = True
+    _save_session(session_id, session)
+    _write_build_manifest(session_id, session, build_key=run.build_key, cache_hit=run.cache_hit)
+
+
+def get_export_file(session_id: str, fmt: str) -> tuple[Path, str, str]:
+    """返回 (文件路径, 下载文件名, media_type)；STEP/STL/DXF/四视图 SVG 均支持按需补算。"""
+    fmt_lower = fmt.lower().strip()
+    mapping = {
+        "step": ("model.step", f"cad_{session_id}.step", "application/step"),
+        "stl": ("model.stl", f"cad_{session_id}.stl", "model/stl"),
+        "dxf": ("model.dxf", f"cad_{session_id}.dxf", "application/dxf"),
+        "svg": ("drawing.svg", f"drawing_{session_id}.svg", "image/svg+xml"),
+        "py": ("model.py", f"cad_{session_id}.py", "text/x-python; charset=utf-8"),
+    }
+    if fmt_lower not in mapping:
+        raise ValueError(f"不支持的导出格式：{fmt!r}（支持 step / stl / dxf / svg / py）")
+
+    filename, download_name, media_type = mapping[fmt_lower]
+    sdir = _session_dir(session_id)
+    path = sdir / filename
+    if fmt_lower in ("step", "stl"):
+        _ensure_materialized_exports(session_id, _load_session(session_id))
+    elif fmt_lower in ("dxf", "svg") and not path.is_file():
+        session = _load_session(session_id)
+        code = str(session.get("code") or "")
+        if not code.strip():
+            raise FileNotFoundError(f"会话 {session_id} 尚未生成可导出代码")
+        params = dict(session.get("resolved_params") or {})
+        if fmt_lower == "dxf":
+            path = export_dxf_on_demand(code, output_dir=sdir, params=params)
+        else:
+            path = export_drawing_svg_on_demand(
+                code,
+                output_dir=sdir,
+                params=params,
+                title=str(session.get("title") or f"零件 {session_id}"),
+            )
+    if not path.is_file():
+        raise FileNotFoundError(f"会话 {session_id} 尚未生成 {fmt_lower.upper()} 文件")
+    return path, download_name, media_type
+
+
+def archive_to_samples(session_id: str, part_name: str | None = None) -> dict[str, Any]:
+    """一键归档当前生成的 STEP 与参数化源码到企业样本库独立子目录（Pillar 5）。"""
+    session = _load_session(session_id)
+    _ensure_materialized_exports(session_id, session)
+    sdir = _session_dir(session_id)
+    step_src = sdir / "model.step"
+    if not step_src.is_file():
+        raise FileNotFoundError("当前会话尚未生成 STEP 文件，无法归档")
+
+    raw_name = (part_name or session.get("title") or f"part-{session_id}").strip()
+    # 使用无下划线的唯一 ID 前缀（T2C-<sid>-<YYYYMMDDHHMMSS>），确保按首个 "_" 拆分 part_id 时全局唯一零冲突
+    safe_label = _SAFE_PART_NAME_RE.sub("-", raw_name).strip("-")[:36] or "part"
+    ts_compact = time.strftime("%Y%m%d%H%M%S")
+    part_uid = f"T2C-{session_id[:8]}-{ts_compact}"
+    stem = f"{part_uid}_{safe_label}"
+
+    archive_dir = CAD_SAMPLES_DIR / "text_to_cad"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    step_dst = archive_dir / f"{stem}.step"
+    py_dst = archive_dir / f"{stem}.py"
+
+    shutil.copy2(step_src, step_dst)
+    if (sdir / "model.py").is_file():
+        shutil.copy2(sdir / "model.py", py_dst)
+    manifest_src = sdir / "build_manifest.json"
+    if manifest_src.is_file():
+        shutil.copy2(manifest_src, archive_dir / f"{stem}_manifest.json")
+
+    if session.get("build_id"):
+        session["confirmed_build_id"] = session["build_id"]
+        _save_session(session_id, session)
+
+    rel_step = str(step_dst.relative_to(PROJECT_ROOT)).replace("\\", "/")
+    logger.info("Text-to-CAD 模型已归档到企业样本库", extra={"session_id": session_id, "part_id": part_uid, "path": rel_step})
+    record_audit_event("archive", session_id=session_id, ok=True, extra={"part_id": part_uid, "path": rel_step})
+    return {
+        "archived": True,
+        "part_id": part_uid,
+        "part_name": stem,
+        "build_id": session.get("build_id"),
+        "step_path": rel_step,
+        "size_bytes": step_dst.stat().st_size,
+        "message": f"已归档至 {rel_step}（唯一零件编号 {part_uid}，可直接增量入库检索）",
+    }
+
+
+def get_storage_stats() -> dict[str, Any]:
+    """统计 Text-to-CAD 运行目录的会话数与磁盘占用（MB）。"""
+    if not TEXT_TO_CAD_DIR.is_dir():
+        return {"session_count": 0, "disk_usage_mb": 0.0}
+    session_count = 0
+    total_bytes = 0
+    for child in TEXT_TO_CAD_DIR.iterdir():
+        if child.is_dir() and (child / "session.json").is_file():
+            session_count += 1
+            for f in child.rglob("*"):
+                if f.is_file():
+                    try:
+                        total_bytes += f.stat().st_size
+                    except OSError:
+                        pass
+    return {"session_count": session_count, "disk_usage_mb": round(total_bytes / (1024 * 1024), 2)}
+
+
+def cleanup_expired_sessions(max_age_days: int = 30, max_sessions: int = 200) -> dict[str, int]:
+    """清理过期或超出上限的会话目录，防止服务器磁盘无限增长（Enterprise TTL Governance）。"""
+    if not TEXT_TO_CAD_DIR.is_dir():
+        return {"removed": 0, "remaining": 0}
+    cutoff = time.time() - max_age_days * 86400
+    entries: list[tuple[float, Path]] = []
+    for child in TEXT_TO_CAD_DIR.iterdir():
+        meta = child / "session.json"
+        if child.is_dir() and meta.is_file():
+            try:
+                mtime = meta.stat().st_mtime
+                entries.append((mtime, child))
+            except OSError:
+                continue
+
+    entries.sort(key=lambda x: x[0], reverse=True)
+    removed = 0
+    for idx, (mtime, folder) in enumerate(entries):
+        if mtime < cutoff or idx >= max_sessions:
+            shutil.rmtree(folder, ignore_errors=True)
+            removed += 1
+    return {"removed": removed, "remaining": len(entries) - removed}
+
+
+def get_enterprise_metrics(window_days: int = 30) -> dict[str, Any]:
+    """汇总建模成功率、自愈率、Token 消耗与磁盘占用指标。"""
+    metrics = summarize_metrics(window_days=window_days)
+    metrics["storage"] = get_storage_stats()
+    return metrics
+
+
+def build_delivery_zip(session_id: str) -> tuple[bytes, str]:
+    """一键打包企业级工程交付包（STEP + STL + DXF + 四视图 SVG + .py + build_manifest.json + 工程规格与 DFM 报告）。"""
+    session = _load_session(session_id)
+    _ensure_materialized_exports(session_id, session)
+    sdir = _session_dir(session_id)
+    if not (sdir / "model.step").is_file():
+        raise FileNotFoundError("当前会话尚未生成 STEP 文件，无法打包交付")
+
+    code = str(session.get("code") or "")
+    params = dict(session.get("resolved_params") or {})
+    title = str(session.get("title") or f"cad_{session_id}")
+    safe_stem = _SAFE_PART_NAME_RE.sub("_", title).strip("_")[:40] or f"cad_{session_id}"
+
+    # 按需补齐 DXF 与四视图 SVG（容错：单个衍生格式失败不阻断整体打包）
+    try:
+        export_dxf_on_demand(code, output_dir=sdir, params=params)
+    except Exception:
+        logger.warning("打包交付包时 DXF 生成失败，已跳过", exc_info=True)
+    try:
+        export_drawing_svg_on_demand(code, output_dir=sdir, params=params, title=title)
+    except Exception:
+        logger.warning("打包交付包时四视图 SVG 生成失败，已跳过", exc_info=True)
+
+    # 生成工程规格说明书 & DFM 体检报告
+    metrics = session.get("metrics") or {}
+    bbox = metrics.get("bbox_mm") or {}
+    vol_cm3 = float(metrics.get("volume_mm3") or 0.0) / 1000.0
+    area_cm2 = float(metrics.get("surface_area_mm2") or 0.0) / 100.0
+    dfm = session.get("dfm") or evaluate_dfm(metrics, prompt=title)
+
+    spec_lines = [
+        f"工艺智核 Text-to-CAD 工程交付规格书",
+        "=" * 48,
+        f"零件名称：{title}",
+        f"会话编号：{session_id}",
+        f"生成模型：{session.get('model_id') or '内置参数化模板'}",
+        f"导出时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "【一、几何与质量估算】",
+        f"- 外包尺寸 (X×Y×Z)：{bbox.get('x', '-')} × {bbox.get('y', '-')} × {bbox.get('z', '-')} mm",
+        f"- 净体积：{vol_cm3:.2f} cm³",
+        f"- 表面积：{area_cm2:.2f} cm²",
+        f"- 拓扑统计：{metrics.get('solids', 0)} 实体 / {metrics.get('faces', 0)} 面 / {metrics.get('edges', 0)} 边",
+        f"- 45号钢参考净重 (7.85 g/cm³)：{vol_cm3 * 7.85:.1f} g",
+        f"- 6061铝合金参考净重 (2.70 g/cm³)：{vol_cm3 * 2.70:.1f} g",
+        f"- 304不锈钢参考净重 (7.93 g/cm³)：{vol_cm3 * 7.93:.1f} g",
+        "",
+        "【二、当前参数清单】",
+    ]
+    for item in session.get("params_schema") or []:
+        spec_lines.append(f"- {item.get('label')} ({item.get('name')}): {item.get('value')} {item.get('unit', '')}")
+    if not (session.get("params_schema") or []):
+        spec_lines.append("- （无声明式参数）")
+
+    spec_lines.extend(
+        [
+            "",
+            f"【三、DFM 可制造性预检报告（综合评分：{dfm.get('score', '-')} / 100）】",
+        ]
+    )
+    for chk in dfm.get("checks") or []:
+        spec_lines.append(f"- [{str(chk.get('level', '')).upper()}] {chk.get('title')}：{chk.get('detail')}")
+
+    if not (sdir / "build_manifest.json").is_file():
+        _write_build_manifest(session_id, session)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src_name, arc_name in (
+            ("model.step", f"{safe_stem}.step"),
+            ("model.stl", f"{safe_stem}.stl"),
+            ("model.dxf", f"{safe_stem}.dxf"),
+            ("drawing.svg", f"{safe_stem}_4view.svg"),
+            ("model.py", f"{safe_stem}.py"),
+            ("build_manifest.json", "build_manifest.json"),
+        ):
+            fp = sdir / src_name
+            if fp.is_file():
+                zf.write(fp, arcname=arc_name)
+        zf.writestr(f"{safe_stem}_工程规格与DFM报告.txt", "\n".join(spec_lines).encode("utf-8"))
+
+    return buf.getvalue(), f"{safe_stem}_delivery_pack.zip"
+
+
+def get_inspection_png_path(session_id: str) -> Path:
+    """获取或按需渲染四视图视觉审图 PNG（核对所属 build_key，防止缓存切换或调参后误用旧图）。"""
+    session = _load_session(session_id)
+    sdir = _session_dir(session_id)
+    png_path = sdir / "inspection_4view.png"
+    expected_key = session.get("build_key")
+    recorded_key = _read_inspection_png_key(sdir)
+    if png_path.is_file() and (expected_key is None or recorded_key == expected_key):
+        return png_path
+
+    # 过期或缺失时强制清除旧图并按当前成功构建重新渲染
+    png_path.unlink(missing_ok=True)
+    code = str(session.get("code") or "")
+    if not code.strip():
+        raise FileNotFoundError(f"会话 {session_id} 尚未生成可渲染代码")
+    png_path = render_inspection_png_on_demand(
+        code,
+        output_dir=sdir,
+        params=dict(session.get("resolved_params") or {}),
+        part_name=str(session.get("title") or f"cad_{session_id}"),
+    )
+    _tag_inspection_png(sdir, expected_key)
+    return png_path
+
+
+def run_visual_audit_for_session(session_id: str, prompt_override: str | None = None) -> dict[str, Any]:
+    """对当前会话模型执行一次实时四视图无头渲染 + VLM 视觉审图验收，并持久化结果。"""
+    session = _load_session(session_id)
+    png_path = get_inspection_png_path(session_id)
+    history = list(session.get("history") or [])
+    last_user_prompt = next(
+        (str(h.get("content") or "") for h in reversed(history) if h.get("role") == "user"),
+        "",
+    )
+    target_prompt = (prompt_override or last_user_prompt or str(session.get("title") or "机械零件")).strip()
+    visual_audit = critique_four_view_png(png_path, target_prompt, dict(session.get("metrics") or {}))
+    session["visual_audit"] = _bind_visual_audit_key(visual_audit, session.get("build_key"))
+    _save_session(session_id, session)
+    return _attach_mesh(session_id, session)
+
+
+def search_similar_in_catalog(session_id: str, top_k: int = 8) -> dict[str, Any]:
+    """用当前会话生成的 STEP 模型直接调用现有 search_by_step，去企业零件库查重/找相似件。"""
+    session = _load_session(session_id)
+    _ensure_materialized_exports(session_id, session)
+    step_path = _session_dir(session_id) / "model.step"
+    if not step_path.is_file():
+        raise FileNotFoundError("当前会话尚未生成 STEP 文件，请先生成或编译模型")
+
+    result = search_by_step(step_path, top_k=top_k)
+    hits: list[dict[str, Any]] = []
+    for idx, hit in enumerate(result.geometry, start=1):
+        hits.append(
+            {
+                "rank": int(getattr(hit, "rank", idx)),
+                "part_id": str(getattr(hit, "part_id", "")),
+                "source_file": str(getattr(hit, "source_file", "")),
+                "file_name": str(getattr(hit, "file_name", "")),
+                "score": float(getattr(hit, "score", 0.0) or 0.0),
+                "reasons": list(getattr(hit, "reasons", None) or []),
+                "part_family": str(
+                    getattr(hit, "part_family", "")
+                    or getattr(hit, "model_group_type", "")
+                    or "机械零件"
+                ),
+                "bounding_box": dict(getattr(hit, "bounding_box", None) or {}),
+                "volume_mm3": getattr(hit, "volume_mm3", None),
+                "design_metadata": dict(getattr(hit, "design_metadata", None) or {}),
+                "summary": str(getattr(hit, "summary", "") or getattr(hit, "file_name", "")),
+            }
+        )
+    return {
+        "session_id": session_id,
+        "query_summary": str(getattr(result, "query_summary", "") or f"共检索到 {len(hits)} 个几何相似零件"),
+        "geometry": hits,
+    }

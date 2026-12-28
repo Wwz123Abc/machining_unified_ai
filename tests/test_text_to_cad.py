@@ -1,0 +1,953 @@
+"""Text-to-CAD 模块自动化测试（覆盖 Pillar 1~5 全部核心能力）。"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from machining_unified.api.service import app
+from machining_unified.text_to_cad._runner import validate_code_ast
+from machining_unified.text_to_cad.dfm import evaluate_dfm
+from machining_unified.text_to_cad.sandbox import execute_cad_script
+from machining_unified.text_to_cad.standards_kb import retrieve_engineering_context
+from machining_unified.text_to_cad.telemetry import SlidingWindowRateLimiter
+from machining_unified.text_to_cad.templates import TEMPLATES
+
+
+def test_ast_security_blocks_dangerous_code() -> None:
+    assert validate_code_ast("import os\nos.system('whoami')") is not None
+    assert validate_code_ast("from subprocess import run") is not None
+    assert validate_code_ast("open('/etc/passwd')") is not None
+    assert validate_code_ast("x = ().__class__.__bases__") is not None
+    assert validate_code_ast("from build123d import *\nfrom machining_cad import spur_gear\nimport math\n") is None
+
+
+def test_extract_python_code_handles_plan_prose_and_unclosed_fences() -> None:
+    from machining_unified.text_to_cad.generator import extract_python_code
+
+    # 1. 未闭合 ```python 代码块前带中文《建模规划》与全角冒号
+    unclosed_reply = (
+        "《建模规划》：\n"
+        "1. 基准坐标系：原点在底面中心\n"
+        "2. 主体：先建方块再开孔\n"
+        "```python\n"
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Box(20, 20, 10)\n"
+    )
+    summary1, code1 = extract_python_code(unclosed_reply)
+    assert "建模规划" in summary1
+    assert code1.startswith("from build123d import *")
+    assert validate_code_ast(code1) is None
+
+    # 2. 完全无围栏、中文说明直接接 Python 代码
+    fenceless_reply = (
+        "建模规划：\n"
+        "基准面：XY 平面\n\n"
+        "from build123d import *\n"
+        "PARAMS = {}\n"
+        "def build(params):\n"
+        "    return Cylinder(10, 20)\n"
+    )
+    summary2, code2 = extract_python_code(fenceless_reply)
+    assert "基准面" in summary2
+    assert code2.startswith("from build123d import *")
+    assert validate_code_ast(code2) is None
+
+
+def test_machining_cad_all_high_level_primitives_in_sandbox() -> None:
+    """验证高阶机械特征库 8 个核心原语全部在沙箱中稳定编译为有效单一实体。"""
+    cases = [
+        ("spur_gear", "from machining_cad import spur_gear\ndef build(p): return spur_gear(module=2.0, teeth=20, face_width=14, bore_diameter=12, hub_diameter=24, hub_height=8, keyway_width=4, keyway_depth=1.8)"),
+        ("gb_flange", "from machining_cad import gb_flange\ndef build(p): return gb_flange(outer_diameter=120, bore_diameter=40, thickness=16, bolt_circle_diameter=92, bolt_hole_diameter=11, bolt_count=6)"),
+        ("heatsink_base", "from machining_cad import heatsink_base\ndef build(p): return heatsink_base(length=80, width=50, base_thickness=5, fin_height=18, fin_thickness=2.5, fin_count=7)"),
+        ("rib_plate", "from machining_cad import rib_plate\ndef build(p): return rib_plate(length=30, height=30, thickness=6)"),
+        ("t_slot_profile", "from machining_cad import t_slot_profile\ndef build(p): return t_slot_profile(length=150, width=90, height=24, slot_top_width=10, slot_bottom_width=18, slot_neck_depth=7, slot_total_depth=14, slot_count=2)"),
+        ("metric_bolt_pattern_plate", "from machining_cad import metric_bolt_pattern_plate\ndef build(p): return metric_bolt_pattern_plate(length=120, width=80, thickness=14, bolt_spec='M8', hole_type='counterbore', center_hole_diameter=25)"),
+        ("pillow_block_housing", "from machining_cad import pillow_block_housing\ndef build(p): return pillow_block_housing(bearing_code='6205', mount_bolt='M10')"),
+        ("stepped_shaft_with_keyway", "from machining_cad import stepped_shaft_with_keyway\ndef build(p): return stepped_shaft_with_keyway(sections=[(24, 40), (38, 60), (24, 40)], keyway_section=0, keyway_width=8, keyway_depth=4, relief_groove=True)"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, code in cases:
+            r = execute_cad_script(code, Path(tmp) / name)
+            assert r.ok, f"{name} failed: {r.error}"
+            assert r.metrics["is_valid"] is True, f"{name} invalid B-Rep"
+            assert r.metrics["solids"] == 1, f"{name} solids={r.metrics['solids']}"
+            assert r.metrics["volume_mm3"] > 100.0, f"{name} volume too small"
+
+
+def test_standards_kb_matches_gb_specs_and_snippets() -> None:
+    ctx, tags = retrieve_engineering_context("画一个配6205轴承的轴承座，底座打M8沉头孔")
+    assert "GB/T 5277 螺栓过孔与沉头孔" in tags
+    assert "深沟球轴承常用尺寸" in tags
+    assert "Ø14.5" in ctx and "52" in ctx
+
+    ctx2, tags2 = retrieve_engineering_context("设计一个铝散热器带键槽")
+    assert "散热片阵列模板" in tags2
+    assert "GB/T 1095 平键槽" in tags2
+
+    # P0.3.2 & P1.4.2：中文混排 ASCII 负向环视正则 + 口语同义词归一化验证
+    ctx3, tags3 = retrieve_engineering_context("4040铝型材支架，带2个M6沉头孔")
+    assert "常用工业铝型材规格" in tags3
+    assert "GB/T 5277 螺栓过孔与沉头孔" in tags3
+    assert "40×40" in ctx3 and "Ø11.0" in ctx3
+
+    ctx4, tags4 = retrieve_engineering_context("42电机支架，打牙M4，加一个跑道孔")
+    assert "步进/伺服电机安装法兰" in tags4
+    assert "GB/T 196 螺纹攻丝底孔速查" in tags4
+    assert "GB/T 119 定位销与调节腰型孔" in tags4
+
+
+def test_sandbox_executes_flange_and_multi_solid_assembly() -> None:
+    flange = next(t for t in TEMPLATES if t.id == "flange")
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp)
+        r1 = execute_cad_script(flange.code, out_dir)
+        assert r1.ok, r1.error
+        assert r1.metrics["bbox_mm"]["x"] == 120.0
+        assert r1.exports["step"] and r1.exports["stl"] and r1.exports["dxf"]
+        assert r1.mesh and len(r1.mesh["vertices"]) > 0
+
+        dfm = evaluate_dfm(r1.metrics, prompt="标准法兰盘")
+        assert 0 <= dfm["score"] <= 100
+        assert any(c["code"] == "SINGLE_SOLID" for c in dfm["checks"])
+
+        r2 = execute_cad_script(flange.code, out_dir, params={"outer_diameter": 160.0})
+        assert r2.ok, r2.error
+        assert r2.metrics["bbox_mm"]["x"] == 160.0
+
+        # 多零件装配体应产出 parts 列表供爆炸视图使用
+        asm_code = (
+            "from build123d import *\n"
+            "def build(params):\n"
+            "    p1 = Box(20, 20, 10)\n"
+            "    p2 = Pos(0, 0, 25) * Box(12, 12, 10)\n"
+            "    return Compound(children=[p1, p2])\n"
+        )
+        r3 = execute_cad_script(asm_code, out_dir)
+        assert r3.ok, r3.error
+        assert r3.metrics["solids"] == 2
+        assert len((r3.mesh or {}).get("parts") or []) == 2
+
+
+def test_api_full_lifecycle_dfm_svg_versions_and_silent_defect_repair() -> None:
+    client = TestClient(app)
+
+    # 1. 状态与多模型列表
+    st = client.get("/api/text-to-cad/status")
+    assert st.status_code == 200
+    assert st.json()["build123d_ready"] is True
+    assert st.json()["warm_worker"] is True
+    assert len(st.json()["models"]) >= 4
+
+    # 2. 模板编译 -> 参数重算 -> 代码新版本 -> 版本回退 -> 四视图 SVG & 多格式下载 -> 会话列表与删除
+    created = client.post("/api/text-to-cad/templates/flange")
+    assert created.status_code == 200, created.text
+    body = created.json()
+    sid = body["session_id"]
+    assert body["dfm"]["score"] >= 70
+    assert len(body["versions"]) == 1
+
+    rebuilt = client.post(f"/api/text-to-cad/sessions/{sid}/rebuild", json={"params": {"outer_diameter": 150.0}})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert rebuilt.json()["metrics"]["bbox_mm"]["x"] == 150.0
+
+    # 手改代码触发 v2 快照，再回退到 v1
+    v2_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(40, 40, 20)\n"
+        "    return p.part\n"
+    )
+    rebuilt_v2 = client.post(f"/api/text-to-cad/sessions/{sid}/rebuild", json={"code": v2_code})
+    assert rebuilt_v2.status_code == 200
+    assert rebuilt_v2.json()["current_version"] == 2
+    assert rebuilt_v2.json()["metrics"]["bbox_mm"]["x"] == 40.0
+
+    reverted = client.post(f"/api/text-to-cad/sessions/{sid}/revert/1")
+    assert reverted.status_code == 200
+    assert reverted.json()["current_version"] == 1
+    assert reverted.json()["metrics"]["bbox_mm"]["x"] == 120.0
+
+    # 四视图工程图 SVG 与多格式下载
+    svg_resp = client.get(f"/api/text-to-cad/sessions/{sid}/drawing.svg")
+    assert svg_resp.status_code == 200
+    assert "<svg" in svg_resp.text and "主视图" in svg_resp.text
+
+    for fmt in ("step", "stl", "dxf", "svg", "py"):
+        dl = client.get(f"/api/text-to-cad/sessions/{sid}/download/{fmt}")
+        assert dl.status_code == 200
+        assert len(dl.content) > 50
+
+    # 企业级一键工程交付包 ZIP 检验（含 build_manifest.json）
+    zip_resp = client.get(f"/api/text-to-cad/sessions/{sid}/download-package")
+    assert zip_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+        names = zf.namelist()
+        assert any(n.endswith(".step") for n in names)
+        assert any(n.endswith(".stl") for n in names)
+        assert any(n.endswith(".dxf") for n in names)
+        assert any(n.endswith("_4view.svg") for n in names)
+        assert any(n.endswith(".py") for n in names)
+        assert "build_manifest.json" in names
+        assert any("工程规格与DFM报告.txt" in n for n in names)
+        import json as _json
+
+        manifest = _json.loads(zf.read("build_manifest.json").decode("utf-8"))
+        assert len(manifest["script_sha256"]) == 64
+        assert manifest["geometry_verification"]["unit"] == "MM"
+        assert manifest["geometry_verification"]["brep_valid"] is True
+        assert manifest["geometry_verification"]["unified_same_domain"] is True
+
+    # 监控指标接口与限流器单测
+    metrics_resp = client.get("/api/text-to-cad/metrics")
+    assert metrics_resp.status_code == 200
+    assert "generations" in metrics_resp.json() and "storage" in metrics_resp.json()
+
+    # 外观概念 3D 多引擎注册表与历史接口
+    prov_resp = client.get("/api/text-to-cad/concept/providers")
+    assert prov_resp.status_code == 200
+    prov_ids = [p["id"] for p in prov_resp.json()["providers"]]
+    assert {"tripo3d", "meshy", "hunyuan3d"}.issubset(set(prov_ids))
+    assert client.get("/api/text-to-cad/concept/jobs").status_code == 200
+
+    limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=60.0)
+    assert limiter.allow("10.0.0.1")[0] is True
+    assert limiter.allow("10.0.0.1")[0] is True
+    assert limiter.allow("10.0.0.1")[0] is False
+
+    # 历史会话列表与清理
+    sessions = client.get("/api/text-to-cad/sessions").json()["sessions"]
+    assert any(s["session_id"] == sid for s in sessions)
+    assert client.delete(f"/api/text-to-cad/sessions/{sid}").status_code == 200
+
+    # 3. Pillar 1：模拟代码没报错但生成 2 个悬空分离实体 -> 触发自动几何纠错合并为单一实体
+    floating_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Compound(children=[Box(30, 30, 10), Pos(60, 0, 0) * Box(10, 10, 10)])\n"
+    )
+    merged_code = (
+        "from build123d import *\n"
+        "PARAMS = {'size': {'value': 30.0, 'min': 10.0, 'max': 100.0, 'step': 1.0, 'unit': 'mm', 'label': '边长'}}\n"
+        "def build(params):\n"
+        "    s = float((params or {}).get('size', 30.0))\n"
+        "    with BuildPart() as p:\n"
+        "        Box(s, s, s)\n"
+        "    return p.part\n"
+    )
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版支架", floating_code, "deepseek-reasoner", ["加强筋建模规范"], {"prompt": 120, "completion": 80}),
+        ),
+        patch("machining_unified.text_to_cad.service.repair_cad_code", return_value=("已合并分离实体", merged_code)),
+    ):
+        gen = client.post(
+            "/api/text-to-cad/generate",
+            json={"prompt": "画一个30mm立方体支架", "model_id": "deepseek-reasoner"},
+        )
+        assert gen.status_code == 200, gen.text
+        gdata = gen.json()
+        assert gdata["error"] is None
+        assert gdata["attempts"] == 2
+        assert gdata["metrics"]["solids"] == 1
+        assert gdata["kb_tags"] == ["加强筋建模规范"]
+        client.delete(f"/api/text-to-cad/sessions/{gdata['session_id']}")
+
+
+def test_industrial_unify_xcaf_brep_cache_and_4view_png() -> None:
+    """验证工业级 6 层能力：UnifySameDomain 碎面合并、XCAF STEP 零件名/单位、.brep 与 SHA-256 缓存命中、无头四视图 PNG。"""
+    # 两个共面堆叠方块：clean() 应把 10 个碎面合并回 6 个干净面
+    stacked_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(40, 20, 10, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with Locations((0, 0, 10)):\n"
+        "            Box(40, 20, 10, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "    return p.part\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        d1 = Path(tmp) / "run1"
+        r1 = execute_cad_script(
+            stacked_code,
+            d1,
+            part_name="IndustrialTestBlock",
+            render_inspection_png=True,
+            use_cache=True,
+        )
+        assert r1.ok, r1.error
+        assert r1.metrics["unified_same_domain"] is True
+        assert r1.metrics["faces"] == 6
+        assert r1.metrics["unit"] == "MM"
+        assert (d1 / "model.brep").is_file() and (d1 / "model.brep").stat().st_size > 100
+        assert (d1 / "inspection_4view.png").is_file() and (d1 / "inspection_4view.png").stat().st_size > 1000
+        step_txt = (d1 / "model.step").read_text(encoding="utf-8", errors="ignore")
+        assert "IndustrialTestBlock" in step_txt
+
+        # 第二次相同代码与参数应命中 SHA-256 指纹缓存
+        d2 = Path(tmp) / "run2"
+        r2 = execute_cad_script(stacked_code, d2, part_name="IndustrialTestBlock", use_cache=True)
+        assert r2.ok and r2.cache_hit is True
+        assert r2.elapsed_ms < 200.0
+        assert (d2 / "model.step").is_file() and (d2 / "model.brep").is_file()
+
+
+def test_preview_only_rebuild_and_on_demand_materialization() -> None:
+    """验证预览/导出分离：preview_only=True 拖动滑块时不写 STEP，点击下载时透明按需补算。"""
+    from machining_unified.text_to_cad.service import _session_dir
+
+    client = TestClient(app)
+
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200, tpl.text
+    sid = tpl.json()["session_id"]
+    sdir = _session_dir(sid)
+    try:
+        # 滑块预览模式重算：应删除旧 STEP 以避免脏数据，但仍返回 exports.step=True（延迟物化）
+        reb = client.post(
+            f"/api/text-to-cad/sessions/{sid}/rebuild",
+            json={"params": {"outer_diameter": 136.0}, "preview_only": True},
+        )
+        assert reb.status_code == 200, reb.text
+        rdata = reb.json()
+        assert rdata["exports"]["step"] is True
+        assert rdata["exports"].get("deferred") is True
+        assert not (sdir / "model.step").is_file()
+
+        # 点击下载 STEP 时应透明触发全量补算并返回合法 STEP 文件
+        dl = client.get(f"/api/text-to-cad/sessions/{sid}/download/step")
+        assert dl.status_code == 200
+        assert "ISO-10303-21" in dl.text
+        assert (sdir / "model.step").is_file()
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_generate_stream_sse_events() -> None:
+    """验证 SSE 流式生成接口按阶段推送进度并最终返回完整会话 JSON。"""
+    client = TestClient(app)
+
+    simple_code = (
+        "from build123d import *\n"
+        "PARAMS = {'w': {'value': 40.0, 'min': 10.0, 'max': 100.0, 'step': 1.0, 'unit': 'mm', 'label': '宽'}}\n"
+        "def build(params):\n"
+        "    w = float((params or {}).get('w', 40.0))\n"
+        "    return Box(w, 25, 10)\n"
+    )
+
+    def _fake_generate(*args, **kwargs):
+        on_progress = kwargs.get("on_progress")
+        if on_progress:
+            on_progress(120, 40)
+        return ("测试流式安装块", simple_code, "deepseek-chat", [], {"prompt": 80, "completion": 60})
+
+    with patch("machining_unified.text_to_cad.service.generate_cad_code", side_effect=_fake_generate):
+        resp = client.post(
+            "/api/text-to-cad/generate-stream",
+            json={"prompt": "生成一个40x25x10的安装块", "model_id": "deepseek-chat"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        events = []
+        for line in resp.text.splitlines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+        stages = [e.get("stage") for e in events]
+        assert "llm" in stages
+        assert "compile" in stages
+        assert stages[-1] == "done"
+        sid = events[-1]["session"]["session_id"]
+        assert events[-1]["session"]["metrics"]["solids"] == 1
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_machining_cad_boundary_stress() -> None:
+    """对 8 个高阶机械特征库原语进行边界尺寸压测，确保极端合理参数下 100% 有效单实体。"""
+    cases = [
+        ("spur_gear_small", "return spur_gear(module=1.5, teeth=14, face_width=10, bore_diameter=8)"),
+        ("spur_gear_large", "return spur_gear(module=3.0, teeth=30, face_width=24, bore_diameter=24, hub_diameter=42, hub_height=10, keyway_width=8, keyway_depth=3.3)"),
+        ("heatsink_dense", "return heatsink_base(length=90, width=56, base_thickness=4, fin_height=22, fin_thickness=1.8, fin_count=10)"),
+        ("tslot_1", "return t_slot_profile(length=80, width=50, height=18, slot_top_width=8, slot_bottom_width=14, slot_neck_depth=5, slot_total_depth=11, slot_count=1)"),
+        ("tslot_3", "return t_slot_profile(length=180, width=120, height=28, slot_top_width=10, slot_bottom_width=18, slot_neck_depth=7, slot_total_depth=14, slot_count=3)"),
+        ("flange_small", "return gb_flange(outer_diameter=85, bore_diameter=25, thickness=12, bolt_circle_diameter=62, bolt_hole_diameter=7, bolt_count=4, hub_diameter=44, hub_height=12)"),
+        ("bolt_plate_m3", "return metric_bolt_pattern_plate(length=60, width=40, thickness=8, bolt_spec='M3', hole_type='counterbore')"),
+        ("pillow_6208", "return pillow_block_housing(bearing_code='6208', mount_bolt='M12')"),
+        ("stepped_shaft", "return stepped_shaft_with_keyway(sections=[(18, 25), (25, 45), (32, 30), (20, 20)], keyway_section=1, keyway_width=8, keyway_depth=4)"),
+        ("rib_plate_tall", "return rib_plate(length=45, height=65, thickness=6)"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, body in cases:
+            code = f"from build123d import *\nfrom machining_cad import *\ndef build(params):\n    {body}\n"
+            res = execute_cad_script(code, Path(tmp) / name, preview_only=True, use_cache=False)
+            assert res.ok, f"{name} failed: {res.error}"
+            assert res.metrics["is_valid"] is True, f"{name} invalid B-Rep"
+            assert res.metrics["solids"] == 1, f"{name} solids={res.metrics['solids']}"
+
+
+def test_archive_uid_uniqueness_and_failed_rebuild_version_isolation() -> None:
+    """验证 3 项架构加固：归档无下划线唯一 part_id、失败重算不污染最近成功构建、SQLite 增量状态机恢复。"""
+    from scripts.incremental_import_steps import IndexStateStore
+
+    client = TestClient(app)
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    orig = tpl.json()
+    sid = orig["session_id"]
+    orig_code = orig["code"]
+    orig_build_id = orig["build_id"]
+    assert orig_build_id
+
+    try:
+        # 1. 手工提交语法错误的草稿代码 -> 重算报错 422，但 session.code / build_id 仍保持上一次成功版本
+        bad_code = "from build123d import *\ndef build(params):\n    return Box(10, 10, )  # broken\n"
+        bad_resp = client.post(f"/api/text-to-cad/sessions/{sid}/rebuild", json={"code": bad_code})
+        assert bad_resp.status_code == 422
+
+        after = client.get(f"/api/text-to-cad/sessions/{sid}").json()
+        assert after["code"] == orig_code
+        assert after["draft_code"] == bad_code
+        assert after["build_id"] == orig_build_id
+        assert after["error"]
+
+        # 2. 归档命名：按首个 '_' 拆分得到的 part_id 必须以无下划线的 T2C-<sid>-<ts> 开头，避免与同名件冲突
+        arch = client.post(f"/api/text-to-cad/sessions/{sid}/archive", json={"part_name": "SCARA_壳体_测试"})
+        assert arch.status_code == 200, arch.text
+        adata = arch.json()
+        stem = Path(adata["step_path"]).stem
+        split_id = stem.split("_", 1)[0]
+        assert split_id == adata["part_id"]
+        assert split_id.startswith(f"T2C-{sid[:8]}-")
+        # 清理测试归档文件
+        for ext in (".step", ".py", "_manifest.json"):
+            p = Path(adata["step_path"]).with_name(f"{stem}{ext}")
+            if p.is_file():
+                p.unlink()
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+    # 3. SQLite 增量索引状态机：Pending -> GeometryReady -> Failed -> list_incomplete() -> Ready
+    with tempfile.TemporaryDirectory() as tmp:
+        store = IndexStateStore(Path(tmp) / "state.db")
+        try:
+            store.upsert_job("T2C-abc-001", "T2C-abc-001_test.step", "md5aaa", "Pending")
+            store.upsert_job("T2C-abc-001", "T2C-abc-001_test.step", "md5aaa", "GeometryReady", record={"part_id": "T2C-abc-001"})
+            assert len(store.list_incomplete()) == 1
+            store.set_status("T2C-abc-001", "Failed", error="simulated vector crash")
+            inc = store.list_incomplete()
+            assert len(inc) == 1 and inc[0]["status"] == "Failed"
+            store.set_status("T2C-abc-001", "SemanticReady")
+            store.set_status("T2C-abc-001", "MultimodalReady")
+            store.set_status("T2C-abc-001", "Ready")
+            assert store.list_incomplete() == []
+        finally:
+            store.close()
+
+
+def test_repair_loop_final_attempt_validation_and_exception_preservation() -> None:
+    """回归验证：末轮仍多实体必须判失败、末轮恢复单实体判成功、修复异常不消除缺陷、装配体不强行合并。"""
+    client = TestClient(app)
+    two_solids_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Compound(children=[Box(30, 30, 10), Pos(60, 0, 0) * Box(10, 10, 10)])\n"
+    )
+    single_solid_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Box(30, 30, 10)\n"
+    )
+
+    # 1. 三次均可执行但均产出 2 个分离实体 -> 末轮必须经过验收并判失败，且保留上一次成功版本
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    orig = tpl.json()
+    sid = orig["session_id"]
+    orig_code = orig["code"]
+    orig_build_id = orig["build_id"]
+    try:
+        with (
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("两块分离件", two_solids_code, "deepseek-chat", [], {"prompt": 50, "completion": 50}),
+            ),
+            patch(
+                "machining_unified.text_to_cad.service.repair_cad_code",
+                side_effect=[("第1次修复仍分离", two_solids_code), ("第2次修复仍分离", two_solids_code)],
+            ),
+        ):
+            r = client.post("/api/text-to-cad/generate", json={"session_id": sid, "prompt": "改为单个底座零件"})
+            assert r.status_code == 200
+            data = r.json()
+            assert data["error"] and "分离" in data["error"]
+            assert data["attempts"] == 3
+            assert data["code"] == orig_code
+            assert data["build_id"] == orig_build_id
+
+        # 2. 前两次多实体，第三次（末轮）恢复单实体 -> 验收通过并判成功
+        with (
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("初版分离", two_solids_code, "deepseek-chat", [], {"prompt": 50, "completion": 50}),
+            ),
+            patch(
+                "machining_unified.text_to_cad.service.repair_cad_code",
+                side_effect=[("第1次仍分离", two_solids_code), ("第2次合并成功", single_solid_code)],
+            ),
+        ):
+            r2 = client.post("/api/text-to-cad/generate", json={"session_id": sid, "prompt": "改为30x30x10单零件块"})
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["error"] is None
+            assert d2["attempts"] == 3
+            assert d2["metrics"]["solids"] == 1
+            prev_good_code = d2["code"]
+            prev_good_build_id = d2["build_id"]
+
+        # 3. 修复调用抛出异常 -> 不得沿用上一轮 run.ok=True 误判成功，必须保留缺陷与上次成功版本
+        with (
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("初版分离", two_solids_code, "deepseek-chat", [], {"prompt": 50, "completion": 50}),
+            ),
+            patch(
+                "machining_unified.text_to_cad.service.repair_cad_code",
+                side_effect=RuntimeError("LLM gateway 503"),
+            ),
+        ):
+            r3 = client.post("/api/text-to-cad/generate", json={"session_id": sid, "prompt": "改为单零件支架"})
+            assert r3.status_code == 200
+            d3 = r3.json()
+            assert d3["error"] and "分离" in d3["error"] and "503" in d3["error"]
+            assert d3["code"] == prev_good_code
+            assert d3["build_id"] == prev_good_build_id
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+    # 4. 明确要求装配体 -> 允许 2 个实体直接通过
+    with patch(
+        "machining_unified.text_to_cad.service.generate_cad_code",
+        return_value=("双件装配体", two_solids_code, "deepseek-chat", [], {"prompt": 50, "completion": 50}),
+    ):
+        r4 = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个两件套装配体"})
+        assert r4.status_code == 200
+        d4 = r4.json()
+        try:
+            assert d4["error"] is None
+            assert d4["attempts"] == 1
+            assert d4["metrics"]["solids"] == 2
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{d4['session_id']}")
+
+
+def test_explicit_dimension_fidelity_and_conflict_rejection() -> None:
+    """回归验证：法兰显式尺寸（含孔中心半径与夹角）精确保真，冲突参数显式报错不静默篡改。"""
+    import math
+    from build123d import GeomType, import_step
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        # 1. 精确法兰样例：外径 120、厚 10、中心孔 50、分布圆 90、6×Ø9 通孔
+        exact_code = (
+            "from build123d import *\n"
+            "from machining_cad import gb_flange\n"
+            "def build(params):\n"
+            "    return gb_flange(outer_diameter=120, bore_diameter=50, thickness=10, "
+            "bolt_circle_diameter=90, bolt_hole_diameter=9, bolt_count=6, hub_height=0, chamfer_size=0)\n"
+        )
+        res = execute_cad_script(exact_code, tmp_dir / "exact_flange", use_cache=False)
+        assert res.ok, res.error
+        assert res.metrics["bbox_mm"] == {"x": 120.0, "y": 120.0, "z": 10.0}
+        assert res.metrics["solids"] == 1
+
+        # 回读 STEP 核对 6 个 Ø9mm 孔中心半径=45mm、相邻夹角=60°
+        imported = import_step(str(tmp_dir / "exact_flange" / "model.step"))
+        hole_centers: list[tuple[float, float]] = []
+        for f in imported.faces():
+            if f.geom_type != GeomType.CYLINDER:
+                continue
+            r = round(float(f.radius), 2)
+            if abs(r - 4.5) > 0.1:
+                continue
+            c = f.bounding_box().center()
+            xy = (round(float(c.X), 2), round(float(c.Y), 2))
+            if not any(math.hypot(xy[0] - hx, xy[1] - hy) < 0.2 for hx, hy in hole_centers):
+                hole_centers.append(xy)
+        assert len(hole_centers) == 6, f"期望 6 个 Ø9mm 孔，实测 {len(hole_centers)}: {hole_centers}"
+        radii = [math.hypot(x, y) for x, y in hole_centers]
+        assert all(abs(r - 45.0) < 0.08 for r in radii), f"孔中心半径偏离 45mm: {radii}"
+        angles = sorted(math.degrees(math.atan2(y, x)) % 360.0 for x, y in hole_centers)
+        diffs = [((angles[(i + 1) % 6] - angles[i]) % 360.0) for i in range(6)]
+        assert all(abs(d - 60.0) < 0.2 for d in diffs), f"相邻孔夹角偏离 60°: {diffs}"
+
+        # 2. 厚度 2mm 不应被静默改为 3mm
+        thin_code = (
+            "from build123d import *\n"
+            "from machining_cad import gb_flange\n"
+            "def build(params):\n"
+            "    return gb_flange(outer_diameter=120, bore_diameter=50, thickness=2.0, "
+            "bolt_circle_diameter=90, bolt_hole_diameter=9, bolt_count=6, hub_height=0, chamfer_size=0)\n"
+        )
+        r_thin = execute_cad_script(thin_code, tmp_dir / "thin_flange", use_cache=False)
+        assert r_thin.ok, r_thin.error
+        assert abs(r_thin.metrics["bbox_mm"]["z"] - 2.0) < 0.05
+
+        # 3. 36 孔在 Ø92mm 分布圆上重叠 -> 必须显式失败而非静默截断为 32
+        too_many_code = (
+            "from build123d import *\n"
+            "from machining_cad import gb_flange\n"
+            "def build(params):\n"
+            "    return gb_flange(outer_diameter=120, bore_diameter=45, thickness=16, "
+            "bolt_circle_diameter=92, bolt_hole_diameter=11, bolt_count=36, hub_height=0)\n"
+        )
+        r_many = execute_cad_script(too_many_code, tmp_dir / "many_bolts", use_cache=False)
+        assert not r_many.ok and "冲突" in (r_many.error or "")
+
+        # 4. 法兰模板复现算例：外径120、凸台68、孔径11、分布圆70 -> 必须报错干涉，不能静默改为 81.2mm
+        flange_tpl = next(t for t in TEMPLATES if t.id == "flange")
+        r_conflict = execute_cad_script(
+            flange_tpl.code,
+            tmp_dir / "flange_conflict",
+            params={"bolt_circle_diameter": 70.0},
+            use_cache=False,
+        )
+        assert not r_conflict.ok and "干涉" in (r_conflict.error or "")
+
+        # 5. 安装板厚度由 10mm 调至 15mm，板厚变化且孔位/孔径不变、通孔仍贯穿
+        plate_code = (
+            "from build123d import *\n"
+            "from machining_cad import metric_bolt_pattern_plate\n"
+            "PARAMS = {'thickness': {'value': 10.0, 'min': 4.0, 'max': 30.0, 'step': 1.0, 'unit': 'mm', 'label': '板厚'}}\n"
+            "def build(params):\n"
+            "    t = float((params or {}).get('thickness', 10.0))\n"
+            "    return metric_bolt_pattern_plate(length=100, width=80, thickness=t, bolt_spec='M6', hole_type='through', center_hole_diameter=20)\n"
+        )
+        p10 = execute_cad_script(plate_code, tmp_dir / "plate10", params={"thickness": 10.0}, use_cache=False)
+        p15 = execute_cad_script(plate_code, tmp_dir / "plate15", params={"thickness": 15.0}, use_cache=False)
+        assert p10.ok and p15.ok
+        assert p10.metrics["bbox_mm"] == {"x": 100.0, "y": 80.0, "z": 10.0}
+        assert p15.metrics["bbox_mm"] == {"x": 100.0, "y": 80.0, "z": 15.0}
+        # 15mm 体积应严格等于 10mm 体积的 1.5 倍（证明所有通孔贯穿且孔径/孔位完全一致）
+        assert abs(p15.metrics["volume_mm3"] - p10.metrics["volume_mm3"] * 1.5) < 1.0
+
+
+def test_cache_aba_switch_and_preview_export_consistency() -> None:
+    """回归验证：A -> B -> A 缓存命中后四视图 PNG 与 STEP 一致，preview_only 调参后下载与当前参数一致。"""
+    from build123d import import_step
+    from machining_unified.text_to_cad.service import _read_inspection_png_key, _session_dir
+
+    client = TestClient(app)
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    tpl_data = tpl.json()
+    sid = tpl_data["session_id"]
+    a_params = dict(tpl_data["resolved_params"])
+    a_params.update({"outer_diameter": 120.0, "bolt_count": 6})
+    b_params = dict(a_params)
+    b_params.update({"outer_diameter": 150.0, "bolt_count": 8})
+    sdir = _session_dir(sid)
+
+    try:
+        # A (outer=120, bolts=6) 完整构建并生成四视图 PNG
+        a1_resp = client.post(
+            f"/api/text-to-cad/sessions/{sid}/rebuild",
+            json={"params": a_params, "preview_only": False},
+        )
+        assert a1_resp.status_code == 200
+        a_build_key = a1_resp.json()["build_key"]
+        png_a1 = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
+        assert png_a1.status_code == 200 and len(png_a1.content) > 1000
+        assert _read_inspection_png_key(sdir) == a_build_key
+
+        # 切换到 B (outer=150, bolts=8) 并生成四视图 PNG
+        b_resp = client.post(
+            f"/api/text-to-cad/sessions/{sid}/rebuild",
+            json={"params": b_params, "preview_only": False},
+        )
+        assert b_resp.status_code == 200
+        b_data = b_resp.json()
+        b_build_key = b_data["build_key"]
+        assert b_build_key != a_build_key
+        png_b = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
+        assert png_b.status_code == 200
+        assert _read_inspection_png_key(sdir) == b_build_key
+
+        # 切回 A (outer=120, bolts=6) 命中缓存
+        a2_resp = client.post(
+            f"/api/text-to-cad/sessions/{sid}/rebuild",
+            json={"params": a_params, "preview_only": False},
+        )
+        assert a2_resp.status_code == 200
+        a2_data = a2_resp.json()
+        assert a2_data["cache_hit"] is True
+        assert a2_data["build_key"] == a_build_key
+        # 缓存恢复后旧 B 图必须已被清除，再次获取四视图应重绘并绑定 A 的 build_key
+        png_a2 = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
+        assert png_a2.status_code == 200
+        assert _read_inspection_png_key(sdir) == a_build_key
+        assert png_a2.content != png_b.content
+
+        # 回读下载的 STEP 外径应严格为 120mm
+        step_a = client.get(f"/api/text-to-cad/sessions/{sid}/download/step")
+        assert step_a.status_code == 200
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "a.step"
+            sp.write_bytes(step_a.content)
+            bb = import_step(str(sp)).bounding_box()
+            assert abs((bb.max.X - bb.min.X) - 120.0) < 0.2
+
+        # 仅通过 preview_only=True 滑块改变厚度为 24mm（总高 24+18=42mm），再直接下载 STEP
+        prev_resp = client.post(
+            f"/api/text-to-cad/sessions/{sid}/rebuild",
+            json={"params": {"outer_diameter": 120.0, "bolt_count": 6, "flange_thickness": 24.0}, "preview_only": True},
+        )
+        assert prev_resp.status_code == 200
+        assert abs(prev_resp.json()["metrics"]["bbox_mm"]["z"] - 42.0) < 0.1
+        step_prev = client.get(f"/api/text-to-cad/sessions/{sid}/download/step")
+        assert step_prev.status_code == 200
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "prev.step"
+            sp.write_bytes(step_prev.content)
+            bb = import_step(str(sp)).bounding_box()
+            assert abs((bb.max.Z - bb.min.Z) - 42.0) < 0.2
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_review_p0_failed_session_export_and_mesh_isolation() -> None:
+    """复审 P0-01 & P0-02：首次失败拒绝所有导出/归档/查重且返回空预览；修改失败不污染原成功网格与 STEP；兼容有效旧会话。"""
+    from build123d import import_step
+    from machining_unified.text_to_cad.service import _load_session, _save_session, _session_dir
+
+    client = TestClient(app)
+    two_solids_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Compound(children=[Box(30, 30, 10), Pos(60, 0, 0) * Box(10, 10, 10)])\n"
+    )
+
+    # P0-01: 新会话连续 3 次返回分离实体 -> 预览为空、保留 draft_code，STEP/STL/交付包/归档/相似检索全部拒绝
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("分离底座", two_solids_code, "deepseek-chat", [], {"prompt": 30, "completion": 30}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            side_effect=[("仍分离1", two_solids_code), ("仍分离2", two_solids_code)],
+        ),
+    ):
+        r = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个单零件底座"})
+        assert r.status_code == 200
+        d = r.json()
+        sid_fail = d["session_id"]
+        try:
+            assert d["error"] and "分离" in d["error"]
+            assert d["mesh"] is None
+            assert d["draft_code"] == two_solids_code
+            assert not (d.get("code") or "").strip()
+
+            assert client.get(f"/api/text-to-cad/sessions/{sid_fail}/download/step").status_code == 404
+            assert client.get(f"/api/text-to-cad/sessions/{sid_fail}/download/stl").status_code == 404
+            assert client.get(f"/api/text-to-cad/sessions/{sid_fail}/download-package").status_code == 404
+            assert client.post(f"/api/text-to-cad/sessions/{sid_fail}/archive", json={}).status_code == 404
+            assert client.get(f"/api/text-to-cad/sessions/{sid_fail}/similar?top_k=3").status_code == 404
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{sid_fail}")
+
+    # P0-02: 成功构建法兰后制造连续失败 -> 原代码、网格、STEP 必须与失败前完全一致
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    orig = tpl.json()
+    sid = orig["session_id"]
+    orig_mesh = orig["mesh"]
+    orig_code = orig["code"]
+    orig_build_id = orig["build_id"]
+    assert orig_mesh and len(orig_mesh["vertices"]) > 0
+    try:
+        with (
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("破坏性修改", two_solids_code, "deepseek-chat", [], {"prompt": 30, "completion": 30}),
+            ),
+            patch(
+                "machining_unified.text_to_cad.service.repair_cad_code",
+                side_effect=[("仍分离1", two_solids_code), ("仍分离2", two_solids_code)],
+            ),
+        ):
+            bad = client.post("/api/text-to-cad/generate", json={"session_id": sid, "prompt": "修改为单零件法兰"})
+            assert bad.status_code == 200
+            bd = bad.json()
+            assert bd["error"] and "分离" in bd["error"]
+            assert bd["code"] == orig_code
+            assert bd["build_id"] == orig_build_id
+            assert bd["mesh"] == orig_mesh
+
+        # 重新打开会话并下载 STEP，必须仍为原 120mm 法兰
+        reopened = client.get(f"/api/text-to-cad/sessions/{sid}").json()
+        assert reopened["mesh"] == orig_mesh
+        step_resp = client.get(f"/api/text-to-cad/sessions/{sid}/download/step")
+        assert step_resp.status_code == 200
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "orig.step"
+            sp.write_bytes(step_resp.content)
+            bb = import_step(str(sp)).bounding_box()
+            assert abs((bb.max.X - bb.min.X) - 120.0) < 0.2
+
+        # 兼容有效旧会话：移除 build_key/materialized_build_key 但保留有效 code 与磁盘 STEP/STL，仍可正常下载
+        legacy = _load_session(sid)
+        legacy.pop("build_key", None)
+        legacy.pop("materialized_build_key", None)
+        _save_session(sid, legacy)
+        assert (_session_dir(sid) / "model.step").is_file()
+        assert client.get(f"/api/text-to-cad/sessions/{sid}/download/step").status_code == 200
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_review_p1_vlm_reject_without_issues_and_stale_score_reset() -> None:
+    """复审 P1-03 & P1-04：VLM 明确拒绝但无明细必须拦截；重建/回退后不沿用旧构建评分，手动审图重新绑定。"""
+    client = TestClient(app)
+    single_code = "from build123d import *\ndef build(params):\n    return Box(40, 40, 12)\n"
+
+    # P1-03a: 视觉明确拒绝且 issues 为空 -> 必须触发纠错并最终判失败（不可静默放行）
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.get_vlm_status",
+            return_value={"configured": True, "model": "mock-vlm"},
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版块", single_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            side_effect=[("修1", single_code), ("修2", single_code)],
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.critique_four_view_png",
+            return_value={"enabled": True, "model": "mock-vlm", "approved": False, "score": 30, "issues": [], "summary": "reject"},
+        ),
+    ):
+        r = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个带孔底座"})
+        assert r.status_code == 200
+        d = r.json()
+        try:
+            assert d["error"] and "reject" in d["error"]
+            assert d["attempts"] == 3
+            assert not d.get("build_id")
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{d['session_id']}")
+
+    # P1-03b: 视觉明确拒绝且有明细 -> 同样拦截；未配置视觉服务 -> 正常通过
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.get_vlm_status",
+            return_value={"configured": False, "model": None},
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版块", single_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+        ),
+    ):
+        r_off = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个简单方块"})
+        assert r_off.status_code == 200
+        d_off = r_off.json()
+        try:
+            assert d_off["error"] is None
+            assert d_off["build_id"]
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{d_off['session_id']}")
+
+    # P1-04: 已有 98 分评分 -> 改参重建/版本回退后旧评分必须清空；手动审图重新绑定当前 build_key
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    sid = tpl.json()["session_id"]
+    try:
+        with patch(
+            "machining_unified.text_to_cad.service.critique_four_view_png",
+            return_value={"enabled": True, "model": "mock-vlm", "approved": True, "score": 98, "issues": [], "summary": "ok"},
+        ):
+            va = client.post(f"/api/text-to-cad/sessions/{sid}/visual-audit")
+            assert va.status_code == 200
+            assert va.json()["visual_audit"]["score"] == 98
+            old_bk = va.json()["build_key"]
+            assert va.json()["visual_audit"]["build_key"] == old_bk
+
+        # 外径从 120 改为 150 重建 -> build_key 变化，旧 98 分必须清空
+        rb = client.post(f"/api/text-to-cad/sessions/{sid}/rebuild", json={"params": {"outer_diameter": 150.0}})
+        assert rb.status_code == 200
+        assert rb.json()["build_key"] != old_bk
+        assert rb.json()["visual_audit"] is None
+
+        # 手改代码产出 v2 并赋予 91 分，再回退到 v1 -> v1 不得沿用 v2 的 91 分
+        v2 = client.post(f"/api/text-to-cad/sessions/{sid}/rebuild", json={"code": single_code})
+        assert v2.status_code == 200
+        with patch(
+            "machining_unified.text_to_cad.service.critique_four_view_png",
+            return_value={"enabled": True, "model": "mock-vlm", "approved": True, "score": 91, "issues": [], "summary": "v2 ok"},
+        ):
+            va2 = client.post(f"/api/text-to-cad/sessions/{sid}/visual-audit")
+            assert va2.status_code == 200 and va2.json()["visual_audit"]["score"] == 91
+        rev = client.post(f"/api/text-to-cad/sessions/{sid}/revert/1")
+        assert rev.status_code == 200
+        assert rev.json()["visual_audit"] is None
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_review_p1_small_positive_hub_and_chamfer_fidelity() -> None:
+    """复审 P1-05：零值不生成、正值小凸台（0.5mm）与小倒角（0.05mm）按输入精确反映到实体与 STEP 中。"""
+    from build123d import import_step
+
+    flange_tpl = next(t for t in TEMPLATES if t.id == "flange")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        # 1. 凸台高度 0.0 / 0.5 / 1.0 mm 分别构建并回读 STEP 高度
+        for hub_h, exp_z in ((0.0, 16.0), (0.5, 16.5), (1.0, 17.0)):
+            r = execute_cad_script(
+                flange_tpl.code,
+                tmp_dir / f"hub_{hub_h}",
+                params={"flange_thickness": 16.0, "hub_height": hub_h, "chamfer_size": 0.0},
+                use_cache=False,
+            )
+            assert r.ok, f"hub_height={hub_h} failed: {r.error}"
+            assert abs(r.metrics["bbox_mm"]["z"] - exp_z) < 0.05
+            bb = import_step(str(tmp_dir / f"hub_{hub_h}" / "model.step")).bounding_box()
+            assert abs((bb.max.Z - bb.min.Z) - exp_z) < 0.05
+
+        # 2. gb_flange 同样验证 0.5 mm 凸台 -> 总高 16.5 mm
+        fn_code = (
+            "from build123d import *\n"
+            "from machining_cad import gb_flange\n"
+            "def build(params):\n"
+            "    return gb_flange(outer_diameter=120, bore_diameter=45, thickness=16, "
+            "bolt_circle_diameter=92, bolt_hole_diameter=11, bolt_count=6, hub_diameter=68, hub_height=0.5, chamfer_size=0.0)\n"
+        )
+        r_fn = execute_cad_script(fn_code, tmp_dir / "fn_hub_05", use_cache=False)
+        assert r_fn.ok, r_fn.error
+        assert abs(r_fn.metrics["bbox_mm"]["z"] - 16.5) < 0.05
+
+        # 3. 倒角 0.0 vs 0.05 mm：0.05 mm 不应被静默忽略，体积应严格小于无倒角版本
+        r_ch0 = execute_cad_script(
+            flange_tpl.code,
+            tmp_dir / "ch_0",
+            params={"flange_thickness": 16.0, "hub_height": 0.0, "chamfer_size": 0.0},
+            use_cache=False,
+        )
+        r_ch005 = execute_cad_script(
+            flange_tpl.code,
+            tmp_dir / "ch_005",
+            params={"flange_thickness": 16.0, "hub_height": 0.0, "chamfer_size": 0.05},
+            use_cache=False,
+        )
+        assert r_ch0.ok and r_ch005.ok
+        assert r_ch005.metrics["volume_mm3"] < r_ch0.metrics["volume_mm3"]

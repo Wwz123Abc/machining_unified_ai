@@ -3,6 +3,7 @@
 // RerankedHit 是 HybridHit 附带一个 reason 字段）——两者字段完全兼容，
 // reason 存在时多显示一行"为什么选它"，不存在时就是原来的 hybrid 卡片。
 import FeedbackButton from "@/components/results/FeedbackButton.vue";
+import StepViewer3D from "@/components/viewer3d/StepViewer3D.vue";
 import type { HybridHit, RerankedHit } from "@/api/types";
 
 defineProps<{ hit: HybridHit | RerankedHit; rank: number; query: string }>();
@@ -17,6 +18,7 @@ defineProps<{ hit: HybridHit | RerankedHit; rank: number; query: string }>();
         BM25 {{ hit.lexical_score.toFixed(3) }} ｜族先验 {{ hit.family_prior.toFixed(3) }}
       </div>
     </template>
+    <StepViewer3D :part-id="hit.part_id" :height="220" />
     <p v-if="'reason' in hit && hit.reason" class="result-card__line"><b>为什么选它</b>：{{ hit.reason }}</p>
     <p class="result-card__line">证据维度：{{ hit.evidence.join("、") || "无" }}</p>
     <p class="result-card__line">功能候选：{{ hit.functions.join("、") || "无" }}</p>

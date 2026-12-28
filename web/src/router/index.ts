@@ -14,6 +14,11 @@ const router = createRouter({
       name: "catalog",
       component: () => import("@/pages/CatalogBrowser.vue"),
     },
+    {
+      path: "/text-to-cad",
+      name: "text-to-cad",
+      component: () => import("@/pages/TextToCad.vue"),
+    },
   ],
 });
 

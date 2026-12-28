@@ -19,6 +19,7 @@ function onSelect(index: string) {
       <el-menu mode="horizontal" :default-active="route.path" :ellipsis="false" @select="onSelect">
         <el-menu-item index="/model-search">模型检索</el-menu-item>
         <el-menu-item index="/catalog">零件库</el-menu-item>
+        <el-menu-item index="/text-to-cad">文本建模</el-menu-item>
       </el-menu>
     </el-header>
     <el-main>

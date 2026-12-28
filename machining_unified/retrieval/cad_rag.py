@@ -30,9 +30,13 @@ EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
 @lru_cache(maxsize=1)
 def get_embeddings() -> HuggingFaceEmbeddings:
     # 归一化保证不同用户查询之间的余弦距离换算一致。
+    # 启用离线环境变量时显式传入 local_files_only=True，避免反复联网校验超时（实测本地加载仅 ~0.2s）。
+    model_kwargs: dict[str, Any] = {"device": "cpu"}
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("TRANSFORMERS_OFFLINE") == "1":
+        model_kwargs["local_files_only"] = True
     return HuggingFaceEmbeddings(
         model_name=EMBEDDING_MODEL,
-        model_kwargs={"device": "cpu"},
+        model_kwargs=model_kwargs,
         encode_kwargs={"normalize_embeddings": True},
     )
 

@@ -14,6 +14,7 @@ import numpy as np
 from chromadb.errors import ChromaError
 from PIL import Image, ImageDraw
 
+from machining_unified.cad._native_lock import NATIVE_GEOMETRY_LOCK
 from machining_unified.config.paths import PROJECT_ROOT, VISUAL_CACHE_DIR
 
 logger = logging.getLogger(__name__)
@@ -133,23 +134,28 @@ def _mesh_triangles(source_file: str) -> np.ndarray:
             if cached is not None:
                 return cached
 
-    reader = STEPControl_Reader()
-    if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
-        raise ValueError("STEP mesh read failed")
-    shape = reader.OneShape()
-    BRepMesh_IncrementalMesh(shape, 0.6)
-    triangles: list[np.ndarray] = []
-    explorer = TopExp_Explorer(shape, TopAbs_FACE)
-    while explorer.More():
-        # 对每个 B-Rep 面网格化，再使用一致的等轴视投影，
-        # 使查询图与目录缩略图处于同一个图像比较空间。
-        triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), TopLoc_Location())
-        if triangulation is not None:
-            for index in range(1, int(triangulation.NbTriangles()) + 1):
-                indices = triangulation.Triangle(index).Get()
-                points = np.array([[triangulation.Node(node).X(), triangulation.Node(node).Y(), triangulation.Node(node).Z()] for node in indices], dtype=float)
-                triangles.append(points)
-        explorer.Next()
+    # 2026-09-14 实测：OCP 不是线程安全的，O5 服务的同步路由跑在 Starlette
+    # 线程池里，同一 worker 进程内并发的 OCP 调用会直接崩掉整个进程——不是
+    # 可以用 try/except 拦截的 Python 异常。详见 cad/extraction.py 里
+    # NATIVE_GEOMETRY_LOCK 的说明，两个模块共用同一把锁。
+    with NATIVE_GEOMETRY_LOCK:
+        reader = STEPControl_Reader()
+        if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
+            raise ValueError("STEP mesh read failed")
+        shape = reader.OneShape()
+        BRepMesh_IncrementalMesh(shape, 0.6)
+        triangles: list[np.ndarray] = []
+        explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        while explorer.More():
+            # 对每个 B-Rep 面网格化，再使用一致的等轴视投影，
+            # 使查询图与目录缩略图处于同一个图像比较空间。
+            triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), TopLoc_Location())
+            if triangulation is not None:
+                for index in range(1, int(triangulation.NbTriangles()) + 1):
+                    indices = triangulation.Triangle(index).Get()
+                    points = np.array([[triangulation.Node(node).X(), triangulation.Node(node).Y(), triangulation.Node(node).Z()] for node in indices], dtype=float)
+                    triangles.append(points)
+            explorer.Next()
     if not triangles:
         raise ValueError("STEP contains no triangulated faces")
     result = np.stack(triangles)
@@ -253,63 +259,68 @@ def _vtk_render_mesh(triangles: np.ndarray, size: int, azimuth: float = 35, elev
     import vtk
     import vtk.util.numpy_support as vtk_numpy_support
 
-    renderer, render_window, window_to_image = _thumbnail_render_pipeline(size)
-    renderer.RemoveAllViewProps()
+    # 离屏渲染器/窗口是跨整个目录复用的单例（见 _thumbnail_render_pipeline），
+    # 并发线程同时改它的场景（RemoveAllViewProps/AddActor/Render）会互相
+    # 踩踏甚至崩掉进程——原理与 NATIVE_GEOMETRY_LOCK 保护 OCP 调用一致，
+    # 共用同一把锁把所有原生几何/渲染调用串行化。
+    with NATIVE_GEOMETRY_LOCK:
+        renderer, render_window, window_to_image = _thumbnail_render_pipeline(size)
+        renderer.RemoveAllViewProps()
 
-    points = vtk.vtkPoints()
-    flat = np.ascontiguousarray(triangles.reshape(-1, 3), dtype=np.float64)
-    points.SetData(vtk_numpy_support.numpy_to_vtk(flat, deep=True))
-    triangle_count = len(flat) // 3
-    connectivity = np.empty((triangle_count, 4), dtype=np.int64)
-    connectivity[:, 0] = 3
-    connectivity[:, 1:] = np.arange(len(flat), dtype=np.int64).reshape(-1, 3)
-    id_array = vtk_numpy_support.numpy_to_vtkIdTypeArray(connectivity.ravel(), deep=True)
-    polys = vtk.vtkCellArray()
-    polys.SetCells(triangle_count, id_array)
-    poly_data = vtk.vtkPolyData()
-    poly_data.SetPoints(points)
-    poly_data.SetPolys(polys)
-    # 法线用于光照，而不是我们自己算明暗——真正的 Phong 着色比手写的
-    # "朝向映射灰度"更平滑、更能体现曲面转折。
-    normals = vtk.vtkPolyDataNormals()
-    normals.SetInputData(poly_data)
-    normals.ComputePointNormalsOn()
-    normals.Update()
-    mapper = vtk.vtkPolyDataMapper()
-    mapper.SetInputConnection(normals.GetOutputPort())
-    actor = vtk.vtkActor()
-    actor.SetMapper(mapper)
-    # 钢蓝灰材质而不是纯黑：用户反馈纯黑"不清晰、零件不完整"——根因是
-    # 纯黑材质反射光很少，Phong 高光/阴影几乎不可见，复杂零件的面与面
-    # 之间只能靠细描边分辨，观感上像一坨没有细节的黑色剪影，容易被
-    # 误读成"这个零件缺了一块"。换成浅钢蓝灰 + 打开高光反射后，曲面
-    # 转折靠真实光照体现，细节和轮廓都更容易看清，实测同一个零件肉眼
-    # 对比明显更清楚。
-    actor.GetProperty().SetColor(0.55, 0.63, 0.74)
-    actor.GetProperty().SetAmbient(0.25)
-    actor.GetProperty().SetDiffuse(0.75)
-    actor.GetProperty().SetSpecular(0.3)
-    actor.GetProperty().SetSpecularPower(20)
-    actor.GetProperty().EdgeVisibilityOn()
-    actor.GetProperty().SetEdgeColor(0.08, 0.12, 0.18)
+        points = vtk.vtkPoints()
+        flat = np.ascontiguousarray(triangles.reshape(-1, 3), dtype=np.float64)
+        points.SetData(vtk_numpy_support.numpy_to_vtk(flat, deep=True))
+        triangle_count = len(flat) // 3
+        connectivity = np.empty((triangle_count, 4), dtype=np.int64)
+        connectivity[:, 0] = 3
+        connectivity[:, 1:] = np.arange(len(flat), dtype=np.int64).reshape(-1, 3)
+        id_array = vtk_numpy_support.numpy_to_vtkIdTypeArray(connectivity.ravel(), deep=True)
+        polys = vtk.vtkCellArray()
+        polys.SetCells(triangle_count, id_array)
+        poly_data = vtk.vtkPolyData()
+        poly_data.SetPoints(points)
+        poly_data.SetPolys(polys)
+        # 法线用于光照，而不是我们自己算明暗——真正的 Phong 着色比手写的
+        # "朝向映射灰度"更平滑、更能体现曲面转折。
+        normals = vtk.vtkPolyDataNormals()
+        normals.SetInputData(poly_data)
+        normals.ComputePointNormalsOn()
+        normals.Update()
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(normals.GetOutputPort())
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        # 钢蓝灰材质而不是纯黑：用户反馈纯黑"不清晰、零件不完整"——根因是
+        # 纯黑材质反射光很少，Phong 高光/阴影几乎不可见，复杂零件的面与面
+        # 之间只能靠细描边分辨，观感上像一坨没有细节的黑色剪影，容易被
+        # 误读成"这个零件缺了一块"。换成浅钢蓝灰 + 打开高光反射后，曲面
+        # 转折靠真实光照体现，细节和轮廓都更容易看清，实测同一个零件肉眼
+        # 对比明显更清楚。
+        actor.GetProperty().SetColor(0.55, 0.63, 0.74)
+        actor.GetProperty().SetAmbient(0.25)
+        actor.GetProperty().SetDiffuse(0.75)
+        actor.GetProperty().SetSpecular(0.3)
+        actor.GetProperty().SetSpecularPower(20)
+        actor.GetProperty().EdgeVisibilityOn()
+        actor.GetProperty().SetEdgeColor(0.08, 0.12, 0.18)
 
-    renderer.AddActor(actor)
-    renderer.ResetCamera()
-    camera = renderer.GetActiveCamera()
-    camera.Azimuth(azimuth)
-    camera.Elevation(elevation)
-    renderer.ResetCameraClippingRange()
-    render_window.Render()
+        renderer.AddActor(actor)
+        renderer.ResetCamera()
+        camera = renderer.GetActiveCamera()
+        camera.Azimuth(azimuth)
+        camera.Elevation(elevation)
+        renderer.ResetCameraClippingRange()
+        render_window.Render()
 
-    window_to_image.Modified()
-    window_to_image.Update()
-    vtk_image = window_to_image.GetOutput()
-    width, height, _ = vtk_image.GetDimensions()
-    array = vtk_numpy_support.vtk_to_numpy(vtk_image.GetPointData().GetScalars())
-    array = array.reshape(height, width, -1)
-    # VTK 图像原点在左下角，PIL/一般图片格式原点在左上角，不翻转会上下颠倒。
-    array = np.flipud(array)
-    return Image.fromarray(array.astype("uint8")).convert("RGB")
+        window_to_image.Modified()
+        window_to_image.Update()
+        vtk_image = window_to_image.GetOutput()
+        width, height, _ = vtk_image.GetDimensions()
+        array = vtk_numpy_support.vtk_to_numpy(vtk_image.GetPointData().GetScalars())
+        array = array.reshape(height, width, -1)
+        # VTK 图像原点在左下角，PIL/一般图片格式原点在左上角，不翻转会上下颠倒。
+        array = np.flipud(array)
+        return Image.fromarray(array.astype("uint8")).convert("RGB")
 
 
 def cached_thumbnail(record: dict[str, Any], size: int = 64) -> Image.Image | None:

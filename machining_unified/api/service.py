@@ -31,18 +31,20 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from machining_unified.cad.retrieval import load_cad_catalog
 from machining_unified.cad.visual import _mesh_triangles, cached_thumbnail
@@ -60,15 +62,93 @@ from machining_unified.observability.metrics import evaluate_alerts, record_quer
 from machining_unified.services.model_search import save_step_upload, search_by_image, search_by_step, search_by_text
 from machining_unified.services.plm_connector import find_part_by_id, validate_bom
 from machining_unified.storage.data_status import FAMILY_LABELS, catalog_rows, collect_data_status
+from machining_unified.text_to_cad.router import router as text_to_cad_router
 
 logger = configure_logging()
-app = FastAPI(title="工艺智核检索服务", version="1.0.0")
 
 # 图片检索任务是唯一走异步的分支，用一个有限线程池承接，避免无限制并发
 # 拖垮内存/显存；STEP 与文字检索走同步请求，天然受 uvicorn/Starlette 自身
 # 的并发模型约束，不需要额外的池。
 _IMAGE_JOB_WORKERS = 4
 _image_executor = ThreadPoolExecutor(max_workers=_IMAGE_JOB_WORKERS, thread_name_prefix="image-search-job")
+
+
+_JOB_TTL_SECONDS = 24 * 3600
+
+
+def _cleanup_expired_jobs(max_age_seconds: int = _JOB_TTL_SECONDS) -> int:
+    """清理过期的异步图片检索任务状态文件，避免长期运行磁盘无限增长。"""
+    if not API_JOB_STORE_DIR.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for path in API_JOB_STORE_DIR.glob("*.json"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            logger.warning("清理过期任务文件失败", extra={"path": str(path)}, exc_info=True)
+    return removed
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """应用生命周期管理（替代已弃用的 @app.on_event）。"""
+    removed_jobs = _cleanup_expired_jobs()
+    if removed_jobs:
+        logger.info("启动时已清理过期异步任务文件", extra={"removed": removed_jobs})
+    try:
+        from machining_unified.text_to_cad.service import cleanup_expired_sessions
+
+        t2c_cleanup = cleanup_expired_sessions()
+        if t2c_cleanup.get("removed"):
+            logger.info("启动时已清理过期 Text-to-CAD 会话", extra=t2c_cleanup)
+    except Exception:  # noqa: BLE001
+        logger.warning("Text-to-CAD 启动清理跳过", exc_info=True)
+
+    _catalog()
+    # 尽早触发知识图谱磁盘缓存预热，理由与 app.py 相同：给它比第一次真实
+    # 请求更长的准备时间（见 O6）。
+    ensure_knowledge_graph_ready()
+
+    # 后台线程异步预热 BGE 向量模型与 Chroma 连接：
+    # 之前同步阻塞在 lifespan 里，会与知识图谱后台构图线程争抢 GIL / 导入锁，
+    # 导致 uvicorn 长时间停在 "Waiting for application startup"、无法响应 /healthz。
+    # 改为 daemon 线程预热后，服务 1~2 秒内即可就绪并响应请求。
+    def _warmup_search() -> None:
+        try:
+            search_by_text("预热查询", top_k=1)
+            logger.info("BGE 向量模型与文字检索后台预热完成")
+        except Exception:  # noqa: BLE001 - 预热失败不该阻止服务启动，只留痕
+            logger.exception("后台预热失败，服务仍可用，但首个文字请求可能变慢")
+
+    threading.Thread(target=_warmup_search, name="search-warmup", daemon=True).start()
+
+    try:
+        yield
+    finally:
+        _image_executor.shutdown(wait=False)
+        _thumbnail_executor.shutdown(wait=False)
+
+
+app = FastAPI(title="工艺智核检索服务", version="1.0.0", lifespan=_lifespan)
+app.include_router(text_to_cad_router)
+
+
+@app.middleware("http")
+async def _enterprise_headers_middleware(request: Request, call_next: Any) -> Response:
+    """企业级请求追踪与基础安全响应头。"""
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+    started = time.perf_counter()
+    response: Response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    response.headers.setdefault("X-Request-ID", request_id)
+    response.headers.setdefault("X-Process-Time-Ms", f"{elapsed_ms:.1f}")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 def _job_path(job_id: str) -> Path:
@@ -107,29 +187,9 @@ def _catalog() -> list[dict[str, Any]]:
     return load_cad_catalog()
 
 
-@app.on_event("startup")
-def _on_startup() -> None:
-    _catalog()
-    # 尽早触发知识图谱磁盘缓存预热，理由与 app.py 相同：给它比第一次真实
-    # 请求更长的准备时间（见 O6）。
-    ensure_knowledge_graph_ready()
-
-    # 多 worker 部署下，BGE 向量模型和 Chroma 连接是每个 worker 进程各自的
-    # lru_cache（见 retrieval/cad_rag.py），不跨进程共享。这个 startup 钩子
-    # 会在每个 worker 进程里各跑一次，因此这里发一次真实的哑查询能确保
-    # "每一个" worker 在接真实流量前都是热的——只警告日志、不因预热失败
-    # 阻止服务启动。实测：不做这一步时，多 worker 场景下"运气不好"分到冷
-    # worker 的并发请求会连同模型加载一起排队，10 并发 p95 从个位数秒
-    # 恶化到 15~18 秒；预热后回到与单请求延迟同量级。
-    try:
-        search_by_text("预热查询", top_k=1)
-    except Exception:  # noqa: BLE001 - 预热失败不该阻止服务启动，只留痕
-        logger.exception("启动预热失败，服务仍会启动，但首个真实请求可能变慢")
-
-
 class TextSearchRequest(BaseModel):
-    query: str
-    top_k: int = 3
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=3, ge=1, le=50)
     # N1-N4（自然语言理解、LLM 重排）默认关闭，行为与旧版一致；
     # 显式开启时才会走翻译层/重排层，两者独立可选，对齐 Streamlit 版
     # 两个复选框（app_pages/model_search.py 的 nl_enabled/rerank_enabled）。
@@ -141,7 +201,7 @@ class TextSearchRequest(BaseModel):
     # housing），用户直接选定即可整类消除这个失败模式，且不依赖 DeepSeek
     # 是否配置。材料/表面处理/关键词这类开放词表不适合做成固定选项，
     # 仍交给 NL 翻译层或纯文字检索处理，不在这个字段的范围内。
-    category: str | None = None
+    category: str | None = Field(default=None, max_length=64)
 
 
 def _geometry_hit_to_dict(hit: GeometryHit) -> dict[str, Any]:
@@ -335,10 +395,10 @@ def search_text(request: TextSearchRequest) -> dict[str, Any]:
 
 
 class TextSearchClarifyRequest(BaseModel):
-    original_query: str
-    supplement: str = ""
+    original_query: str = Field(..., min_length=1, max_length=2000)
+    supplement: str = Field(default="", max_length=1000)
     nl_enabled: bool = False
-    top_k: int = 3
+    top_k: int = Field(default=3, ge=1, le=50)
 
 
 @app.post("/search/text/clarify")
@@ -380,7 +440,7 @@ def kg_relations(part_id: str) -> dict[str, Any]:
 
 
 @app.post("/search/step")
-def search_step(file: UploadFile = File(...), top_k: int = 3) -> dict[str, Any]:
+def search_step(file: UploadFile = File(...), top_k: int = Query(default=3, ge=1, le=50)) -> dict[str, Any]:
     started = time.perf_counter()
     query_path: Path | None = None
     query_mesh: dict[str, Any] | None = None
@@ -507,17 +567,34 @@ def submit_feedback(request: FeedbackRequest) -> dict[str, Any]:
 #
 # _mesh_triangles 返回的是未归一化、未限量的三角面数组（形状 (N, 3, 3)），
 # 供图片检索做像素比较用；这里在其基础上做浏览器画布需要的两件事：
-# 按等间隔抽样封顶三角面数量（多结果卡片同屏渲染的性能约束），以及
+# 按上限抽样三角面数量（多结果卡片同屏渲染的性能约束），以及
 # 居中 + 按最大跨度缩放到单位坐标——两者都不会写回缓存，每次请求现算，
 # 计算量在封顶后的三角面规模上是毫秒级，不值得为此再加一层缓存。
-_MESH_MAX_TRIANGLES = 1800  # 与 cad/viewer.py 的 MAX_TRIANGLES 取值一致：
-# 190~260px 的预览框分辨不出三千面与一千八百面的差别，取后者换取帧率。
+# 2026-09-15 实测真实故障：装配级大文件（IMU180-22B-000 等，实测单条
+# 40 万+ 三角面）在 1800 这个上限（原为与 cad/viewer.py 的 MAX_TRIANGLES
+# 对齐，那条注释成立的前提是"单个零件、预览框分辨不出三千面与一千八百
+# 面的差别"，装配级大文件不满足这个前提）下，抽样后只剩不到 0.5% 的
+# 三角面，前端渲染出来是互相不挨着的散点/线段碎片，不是可辨认的实体
+# 形状——不是崩溃，是"能跑但结果看不懂"。调到 30000：装配级大文件仍会
+# 抽样（不会传几十万个顶点拖垮浏览器），但抽样后的密度足以在预览框里
+# 呈现出可辨认的整体轮廓；普通零件三角面数远低于这个上限，本来就不会
+# 被抽样，不受影响。
+_MESH_MAX_TRIANGLES = 30000
+# 固定随机种子：同一个文件重复请求预览时抽样结果一致，不会同一个零件
+# 每次刷新都换一批三角面、让人以为形状在变。
+_MESH_SAMPLE_SEED = 20260915
 
 
 def _prepare_mesh_payload(triangles: np.ndarray, max_triangles: int) -> dict[str, Any]:
     if len(triangles) > max_triangles:
-        stride = max(1, len(triangles) // max_triangles)
-        triangles = triangles[::stride][:max_triangles]
+        # 按固定步长抽样（原实现）在装配级大文件上会系统性地漏掉某些区域——
+        # OCCT 按面遍历三角化结果，各面的三角面数量差异很大，固定步长容易
+        # 连续落在同一批面里、跳过其余面，实测正是"上传的查询文件"预览格
+        # 渲染成稀疏散点的根因。改成无放回随机抽样，统计上更接近对整个
+        # 形状的均匀覆盖，不会系统性地漏掉任何区域。
+        rng = np.random.default_rng(_MESH_SAMPLE_SEED)
+        indices_pool = rng.choice(len(triangles), size=max_triangles, replace=False)
+        triangles = triangles[indices_pool]
     points = triangles.reshape(-1, 3)
     mins, maxs = points.min(axis=0), points.max(axis=0)
     center = (mins + maxs) / 2
@@ -608,7 +685,7 @@ def catalog_thumbnail(part_id: str) -> Response:
 
 
 @app.get("/catalog/{part_id}/similar")
-def catalog_similar(part_id: str, top_k: int = 5) -> dict[str, Any]:
+def catalog_similar(part_id: str, top_k: int = Query(default=5, ge=1, le=50)) -> dict[str, Any]:
     """零件库"以此零件发起检索"：对已在目录里的零件重新跑一次几何相似检索，
     只读、不写任何数据——直接复用 search_by_step，不重新实现一遍算法。
     与 Streamlit 版 status_components._run_search_from_row 行为一致：只展示
@@ -672,13 +749,13 @@ def get_mesh(part_id: str) -> JSONResponse:
 
 
 # ---- 前端静态托管（W1，见 WEB_FRONTEND_MIGRATION.md）----
-_API_PREFIXES = ("/search", "/parts", "/jobs", "/healthz", "/metrics", "/bom", "/catalog", "/kg", "/trend", "/mesh")
+_API_PREFIXES = ("/api", "/search", "/parts", "/jobs", "/healthz", "/metrics", "/bom", "/catalog", "/kg", "/trend", "/mesh")
 # "/catalog" 同时是零件库页面的前端路由（router/index.ts）和 W3 计划新增的
 # API 前缀（GET /catalog/rows 等），裸路径 "/catalog" 必须走 SPA 而不是 404——
 # 只有 "/catalog/xxx" 这种带子路径的才是 API。用一个显式白名单处理这个交叉，
 # 比把 "/catalog" 从 _API_PREFIXES 里删掉更安全：后者会让 "/catalogfoo" 这类
 # 路径也被误判成 SPA 页面。
-_FRONTEND_EXACT_ROUTES = ("/model-search", "/catalog")
+_FRONTEND_EXACT_ROUTES = ("/model-search", "/catalog", "/text-to-cad")
 
 
 def _mount_frontend() -> None:

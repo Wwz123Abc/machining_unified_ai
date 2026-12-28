@@ -72,6 +72,8 @@ API_JOB_STORE_DIR = RUNTIME_DIR / "search_jobs"
 # 检索结果反馈闭环（工业化计划 D5）。JSON Lines 格式、只追加：见
 # observability/feedback.py 顶部注释，为什么不用"整份数组读-改-写"。
 FEEDBACK_PATH = RUNTIME_DIR / "feedback.json"
+# Text-to-CAD 参数化建模会话产物（生成的 .py / .step / .stl / .dxf / 网格缓存与对话历史）。
+TEXT_TO_CAD_DIR = RUNTIME_DIR / "text_to_cad"
 
 VECTOR_STORES_DIR = DATA_ROOT / "vector_stores"
 CAD_VECTOR_DIR = VECTOR_STORES_DIR / "cad_semantic"

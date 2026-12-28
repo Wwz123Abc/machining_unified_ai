@@ -1,0 +1,27 @@
+[project]
+name = "machining-unified-ai"
+version = "1.0.0"
+description = "工艺智核：机械 CAD 模型几何/语义/多模态统一检索服务（FastAPI + Vue 3）"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "unit: 纯单元测试（不依赖外部服务或重型模型）",
+    "integration: 集成测试（需要在线服务或外部依赖）",
+    "slow: 耗时较长的回归测试",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [".venv", "web", "data", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
