@@ -52,10 +52,13 @@ interface SubPartEntry {
   mesh: THREE.Mesh;
   edges: THREE.LineSegments | null;
   centerNorm: THREE.Vector3;
+  box: THREE.Box3;
+  explodeOffset: THREE.Vector3;
   name: string;
 }
 
 let subParts: SubPartEntry[] = [];
+let explodeTraceGroup: THREE.Group | null = null;
 let gltfRoot: THREE.Object3D | null = null;
 const gltfLoader = new GLTFLoader();
 const activeClipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
@@ -149,6 +152,17 @@ function clearModel() {
     modelGroup.remove(sp.group);
   }
   subParts = [];
+  if (explodeTraceGroup) {
+    explodeTraceGroup.traverse((obj) => {
+      if ((obj as THREE.Line).isLine) {
+        const line = obj as THREE.Line;
+        line.geometry?.dispose();
+        (line.material as THREE.Material)?.dispose();
+      }
+    });
+    modelGroup.remove(explodeTraceGroup);
+    explodeTraceGroup = null;
+  }
   if (gltfRoot) {
     gltfRoot.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
@@ -240,13 +254,139 @@ function buildPartGroup(
     grp.add(lines);
   }
 
+  geometry.computeBoundingBox();
+  const localBox = geometry.boundingBox
+    ? geometry.boundingBox.clone()
+    : new THREE.Box3(new THREE.Vector3(-0.1, -0.1, -0.1), new THREE.Vector3(0.1, 0.1, 0.1));
+
   return {
     group: grp,
     mesh: solid,
     edges: lines,
     centerNorm: new THREE.Vector3(centerNorm[0], centerNorm[1], centerNorm[2]),
+    box: localBox,
+    explodeOffset: new THREE.Vector3(),
     name,
   };
+}
+
+/**
+ * 计算工业级“完全分离”爆炸位移：
+ * 1. 自动识别体积最大的基准主体作为锚点；
+ * 2. 对同心/套合零件分配正交与黄金角螺旋展开方向，解决中心重合拉不开的问题；
+ * 3. 基于 3D 包围盒执行多轮防碰撞推开（AABB Separation），保证 100% 时所有零件零重叠完全分开。
+ */
+function computeExplodeOffsets(parts: SubPartEntry[]) {
+  if (parts.length <= 1) {
+    parts.forEach((p) => p.explodeOffset.set(0, 0, 0));
+    return;
+  }
+
+  const sizes = parts.map((p) => p.box.getSize(new THREE.Vector3()));
+  const centers = parts.map((p) => p.box.getCenter(new THREE.Vector3()));
+  const radii = sizes.map((s) => Math.max(s.length() * 0.5, 0.08));
+
+  // 选取包围盒体积最大的零件作为基准锚点（保持不动或作为展开中心）
+  let anchorIdx = 0;
+  let maxVol = -1;
+  sizes.forEach((s, idx) => {
+    const vol = Math.max(s.x, 0.01) * Math.max(s.y, 0.01) * Math.max(s.z, 0.01);
+    if (vol > maxVol) {
+      maxVol = vol;
+      anchorIdx = idx;
+    }
+  });
+  const anchorCenter = centers[anchorIdx];
+
+  // 同心/近中心零件的预设清晰展开方向（优先沿主装配轴 Z，再沿 X/Y 及斜向）
+  const fallbackDirs = [
+    new THREE.Vector3(0, 0, 1),
+    new THREE.Vector3(0, 0, -1),
+    new THREE.Vector3(1, 0, 0.35),
+    new THREE.Vector3(-1, 0, 0.35),
+    new THREE.Vector3(0, 1, 0.35),
+    new THREE.Vector3(0, -1, 0.35),
+  ];
+
+  const dirs: THREE.Vector3[] = parts.map((_, idx) => {
+    if (idx === anchorIdx) return new THREE.Vector3(0, 0, 0);
+    const v = centers[idx].clone().sub(anchorCenter);
+    if (v.length() > 0.06) {
+      return v.normalize();
+    }
+    // 同心/套合零件：按黄金角+轴向交错分配清晰分离方向
+    if (idx - 1 < fallbackDirs.length) {
+      return fallbackDirs[idx % fallbackDirs.length].clone().normalize();
+    }
+    const angle = idx * 2.39996323; // 黄金角 ~137.5°
+    const zDir = idx % 2 === 0 ? 0.65 : -0.65;
+    return new THREE.Vector3(Math.cos(angle), Math.sin(angle), zDir).normalize();
+  });
+
+  // 第一阶段：基于相对距离与零件自身尺寸的强力初始分离
+  const offsets: THREE.Vector3[] = parts.map((_, idx) => {
+    if (idx === anchorIdx) return new THREE.Vector3(0, 0, 0);
+    const dist = centers[idx].distanceTo(anchorCenter);
+    const baseMag = dist * 1.65 + (radii[anchorIdx] + radii[idx]) * 0.72 + 0.32;
+    return dirs[idx].clone().multiplyScalar(baseMag);
+  });
+
+  // 第二阶段：3D AABB 防重叠迭代分离，确保 100% 爆炸时任意两零件间至少留出 gap 清晰空隙
+  const gap = 0.34;
+  const maxIter = 48;
+  const boxA = new THREE.Box3();
+  const boxB = new THREE.Box3();
+  const cA = new THREE.Vector3();
+  const cB = new THREE.Vector3();
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    let anyOverlap = false;
+    for (let i = 0; i < parts.length; i++) {
+      boxA.copy(parts[i].box).translate(offsets[i]);
+      for (let j = i + 1; j < parts.length; j++) {
+        boxB.copy(parts[j].box).translate(offsets[j]);
+
+        const overlapX = Math.min(boxA.max.x, boxB.max.x) - Math.max(boxA.min.x, boxB.min.x) + gap;
+        const overlapY = Math.min(boxA.max.y, boxB.max.y) - Math.max(boxA.min.y, boxB.min.y) + gap;
+        const overlapZ = Math.min(boxA.max.z, boxB.max.z) - Math.max(boxA.min.z, boxB.min.z) + gap;
+
+        if (overlapX > 0 && overlapY > 0 && overlapZ > 0) {
+          anyOverlap = true;
+          boxA.getCenter(cA);
+          boxB.getCenter(cB);
+          const sep = cB.clone().sub(cA);
+
+          // 沿最小穿透轴或分离方向推开，避免零件之间产生多余绕路
+          const push = new THREE.Vector3();
+          if (sep.lengthSq() < 1e-4) {
+            const fallback = dirs[j].lengthSq() > 0 ? dirs[j] : new THREE.Vector3(0, 0, 1);
+            push.copy(fallback).multiplyScalar(Math.min(overlapX, overlapY, overlapZ) + 0.08);
+          } else if (overlapZ <= overlapX && overlapZ <= overlapY) {
+            push.set(0, 0, (sep.z >= 0 ? 1 : -1) * (overlapZ + 0.04));
+          } else if (overlapX <= overlapY) {
+            push.set((sep.x >= 0 ? 1 : -1) * (overlapX + 0.04), 0, 0);
+          } else {
+            push.set(0, (sep.y >= 0 ? 1 : -1) * (overlapY + 0.04), 0);
+          }
+
+          if (i === anchorIdx) {
+            offsets[j].add(push);
+          } else if (j === anchorIdx) {
+            offsets[i].sub(push);
+          } else {
+            offsets[i].addScaledVector(push, -0.5);
+            offsets[j].addScaledVector(push, 0.5);
+          }
+          boxA.copy(parts[i].box).translate(offsets[i]);
+        }
+      }
+    }
+    if (!anyOverlap) break;
+  }
+
+  parts.forEach((p, idx) => {
+    p.explodeOffset.copy(offsets[idx]);
+  });
 }
 
 function updateMesh(payload: CadMeshPayload | null | undefined) {
@@ -273,6 +413,7 @@ function updateMesh(payload: CadMeshPayload | null | undefined) {
     subParts.push(entry);
   }
 
+  computeExplodeOffsets(subParts);
   applyDisplayMode();
   applyClipping();
   applyExplode();
@@ -338,11 +479,76 @@ function applyClipping() {
   }
 }
 
+function updateExplodeTraces(k: number) {
+  if (!modelGroup) return;
+  if (explodeTraceGroup) {
+    explodeTraceGroup.traverse((obj) => {
+      if ((obj as THREE.Line).isLine) {
+        const line = obj as THREE.Line;
+        line.geometry?.dispose();
+        (line.material as THREE.Material)?.dispose();
+      }
+    });
+    modelGroup.remove(explodeTraceGroup);
+    explodeTraceGroup = null;
+  }
+  if (k <= 0.01 || subParts.length <= 1) return;
+
+  const group = new THREE.Group();
+  for (const sp of subParts) {
+    if (sp.explodeOffset.lengthSq() < 1e-4) continue;
+    const start = sp.box.getCenter(new THREE.Vector3());
+    const end = start.clone().addScaledVector(sp.explodeOffset, k);
+    const geom = new THREE.BufferGeometry().setFromPoints([start, end]);
+    const mat = new THREE.LineDashedMaterial({
+      color: 0x38bdf8,
+      dashSize: 0.06,
+      gapSize: 0.04,
+      transparent: true,
+      opacity: 0.55,
+    });
+    const line = new THREE.Line(geom, mat);
+    line.computeLineDistances();
+    group.add(line);
+  }
+  explodeTraceGroup = group;
+  modelGroup.add(group);
+}
+
+function fitCameraToCurrentBounds() {
+  if (!camera || !controls || !modelGroup || !subParts.length) return;
+  const box = new THREE.Box3();
+  const partBox = new THREE.Box3();
+  for (const sp of subParts) {
+    partBox.copy(sp.box).translate(sp.group.position);
+    box.union(partBox);
+  }
+  if (box.isEmpty()) return;
+  const center = box.getCenter(new THREE.Vector3());
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const radius = Math.max(sphere.radius, 0.5);
+  const fovRad = THREE.MathUtils.degToRad(camera.fov);
+  const dist = (radius / Math.sin(fovRad / 2)) * 1.18;
+  const dir = camera.position.clone().sub(controls.target);
+  if (dir.lengthSq() < 1e-6) dir.set(1.9, -2.1, 1.5);
+  dir.normalize();
+  controls.target.copy(center);
+  camera.position.copy(center).addScaledVector(dir, dist);
+  controls.update();
+}
+
 function applyExplode() {
   const k = explodeFactor.value / 100;
   for (const sp of subParts) {
-    sp.group.position.copy(sp.centerNorm).multiplyScalar(k * 1.4);
+    sp.group.position.copy(sp.explodeOffset).multiplyScalar(k);
   }
+  updateExplodeTraces(k);
+}
+
+function toggleFullExplode() {
+  explodeFactor.value = explodeFactor.value >= 95 ? 0 : 100;
+  applyExplode();
+  fitCameraToCurrentBounds();
 }
 
 function setCameraView(view: "iso" | "front" | "top" | "right") {
@@ -527,8 +733,26 @@ onBeforeUnmount(() => {
 
       <div v-if="hasMultiParts" class="cad-viewer__btn-group cad-viewer__clip-group">
         <span class="bar-label">爆炸视图</span>
-        <input v-model.number="explodeFactor" type="range" min="0" max="100" step="2" class="mini-range" />
+        <button
+          type="button"
+          class="viewer-btn"
+          :class="{ active: explodeFactor >= 95 }"
+          title="一键将装配体所有零件完全分开或复原，并自动适配视野"
+          @click="toggleFullExplode"
+        >
+          {{ explodeFactor >= 95 ? "复原" : "完全炸开" }}
+        </button>
+        <input v-model.number="explodeFactor" type="range" min="0" max="180" step="5" class="mini-range" />
         <span class="bar-val">{{ explodeFactor }}%</span>
+        <button
+          v-if="explodeFactor > 0"
+          type="button"
+          class="viewer-btn"
+          title="缩放相机使炸开后的全部零件完整显示在视野内"
+          @click="fitCameraToCurrentBounds"
+        >
+          适配视野
+        </button>
       </div>
     </div>
 

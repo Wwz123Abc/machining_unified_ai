@@ -97,6 +97,36 @@ def evaluate_dfm(metrics: dict[str, Any], prompt: str | None = None) -> dict[str
             }
         )
 
+    # 2.5 装配体零件两两实体干涉检测（OCCT 精确布尔交集）
+    if solids > 1:
+        interferences = list(metrics.get("interferences") or [])
+        if interferences:
+            severe = [c for c in interferences if float(c.get("volume_mm3") or 0.0) >= 10.0]
+            score -= 35 if severe else 15
+            top_desc = "；".join(
+                f"{c.get('part_a')} ↔ {c.get('part_b')}（重叠 {float(c.get('volume_mm3') or 0.0):.1f} mm³）"
+                for c in interferences[:5]
+            )
+            if len(interferences) > 5:
+                top_desc += f" 等共 {len(interferences)} 处"
+            checks.append(
+                {
+                    "code": "ASSEMBLY_INTERFERENCE",
+                    "level": "fail" if severe else "warn",
+                    "title": f"检测到 {len(interferences)} 处装配体实体穿模干涉",
+                    "detail": f"以下零件发生实体重叠，请调整装配坐标或补开避让腔：{top_desc}。",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "code": "ASSEMBLY_INTERFERENCE_OK",
+                    "level": "pass",
+                    "title": "装配体实体干涉检查通过",
+                    "detail": "所有独立子零件之间无实体穿模重叠。",
+                }
+            )
+
     # 3. 薄壁 / 细长比变形风险（采用 2*V/A 估算平均等效壁厚 + 外包细长比）
     est_thickness = (2.0 * volume / area) if area > 1e-3 else min_dim
     if est_thickness < 1.5 and min_dim > 0:

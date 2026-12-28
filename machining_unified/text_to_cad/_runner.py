@@ -243,6 +243,95 @@ def _tessellate_single(
     return vertices, indices, edge_segments
 
 
+def _extract_labeled_solids(shape: Any) -> list[tuple[Any, str]]:
+    """提取装配体中全部独立 Solid 并继承 Compound 子节点的自定义中文/英文 label。"""
+    labeled: list[tuple[Any, str]] = []
+    children = list(getattr(shape, "children", None) or [])
+    if len(children) > 1:
+        for child in children:
+            c_label = str(getattr(child, "label", "") or "").strip()
+            c_solids = list(child.solids()) if hasattr(child, "solids") else []
+            for s_idx, sol in enumerate(c_solids):
+                s_label = str(getattr(sol, "label", "") or "").strip()
+                if s_label:
+                    name = s_label
+                elif c_label:
+                    name = f"{c_label} #{s_idx + 1}" if len(c_solids) > 1 else c_label
+                else:
+                    name = f"零件 {len(labeled) + 1}"
+                labeled.append((sol, name))
+    if len(labeled) <= 1:
+        solids = list(shape.solids()) if hasattr(shape, "solids") else []
+        labeled = [
+            (sol, str(getattr(sol, "label", "") or f"零件 {idx + 1}"))
+            for idx, sol in enumerate(solids)
+        ]
+    return labeled
+
+
+def _detect_assembly_interferences(
+    shape: Any,
+    *,
+    max_parts: int = 24,
+    min_clash_volume_mm3: float = 1.0,
+) -> list[dict[str, Any]]:
+    """OpenCASCADE 装配体精确干涉检测（Clash Detection）：先 AABB 粗筛，再计算两两布尔交集体积。"""
+    labeled_solids = _extract_labeled_solids(shape)
+    if len(labeled_solids) <= 1:
+        return []
+
+    items = labeled_solids[:max_parts]
+    bboxes = []
+    for sol, _ in items:
+        try:
+            bboxes.append(sol.bounding_box())
+        except Exception:
+            bboxes.append(None)
+
+    clashes: list[dict[str, Any]] = []
+    tol = 0.02  # mm，排除纯面贴合/接触，仅对存在实质穿透的零件对执行布尔交集
+    for i in range(len(items)):
+        bb_a = bboxes[i]
+        if bb_a is None:
+            continue
+        sol_a, name_a = items[i]
+        for j in range(i + 1, len(items)):
+            bb_b = bboxes[j]
+            if bb_b is None:
+                continue
+            overlap_x = min(float(bb_a.max.X), float(bb_b.max.X)) - max(float(bb_a.min.X), float(bb_b.min.X))
+            overlap_y = min(float(bb_a.max.Y), float(bb_b.max.Y)) - max(float(bb_a.min.Y), float(bb_b.min.Y))
+            overlap_z = min(float(bb_a.max.Z), float(bb_b.max.Z)) - max(float(bb_a.min.Z), float(bb_b.min.Z))
+            if overlap_x <= tol or overlap_y <= tol or overlap_z <= tol:
+                continue
+
+            sol_b, name_b = items[j]
+            try:
+                common = sol_a & sol_b
+                if common is None:
+                    vol = 0.0
+                elif hasattr(common, "volume"):
+                    vol = float(getattr(common, "volume", 0.0) or 0.0)
+                elif hasattr(common, "__iter__"):
+                    vol = sum(float(getattr(x, "volume", 0.0) or 0.0) for x in common)
+                else:
+                    vol = 0.0
+            except Exception:
+                vol = 0.0
+            if vol >= min_clash_volume_mm3:
+                clashes.append(
+                    {
+                        "part_a": name_a,
+                        "part_b": name_b,
+                        "volume_mm3": round(vol, 2),
+                        "severity": "fail" if vol >= 10.0 else "warn",
+                    }
+                )
+
+    clashes.sort(key=lambda item: float(item["volume_mm3"]), reverse=True)
+    return clashes[:15]
+
+
 def _tessellate_for_threejs(shape: Any, max_triangles: int = 120000) -> dict[str, Any]:
     """把 build123d Shape 离散化为归一化 Three.js 网格 + B-Rep 特征边线（多实体支持分件爆炸视图）。"""
     bb = shape.bounding_box()
@@ -260,19 +349,18 @@ def _tessellate_for_threejs(shape: Any, max_triangles: int = 120000) -> dict[str
     # 若包含多个实体（装配体），分别输出每个子件的网格和归一化质心，供前端分色与爆炸视图使用
     parts_payload: list[dict[str, Any]] = []
     try:
-        solids = list(shape.solids()) if hasattr(shape, "solids") else []
-        if len(solids) > 1:
-            per_limit = max(5000, max_triangles // len(solids))
-            for idx, sol in enumerate(solids[:20]):
+        labeled_solids = _extract_labeled_solids(shape)
+        if len(labeled_solids) > 1:
+            per_limit = max(5000, max_triangles // len(labeled_solids))
+            for idx, (sol, label) in enumerate(labeled_solids[:24]):
                 sv, si, se = _tessellate_single(sol, cx, cy, cz, scale, max_dim, per_limit)
                 sbb = sol.bounding_box()
                 scx = (float(sbb.min.X + sbb.max.X) * 0.5 - cx) * scale
                 scy = (float(sbb.min.Y + sbb.max.Y) * 0.5 - cy) * scale
                 scz = (float(sbb.min.Z + sbb.max.Z) * 0.5 - cz) * scale
-                label = str(getattr(sol, "label", "") or f"零件 {idx + 1}")
                 parts_payload.append(
                     {
-                        "name": label,
+                        "name": label or f"零件 {idx + 1}",
                         "center_norm": [round(scx, 5), round(scy, 5), round(scz, 5)],
                         "vertices": sv,
                         "indices": si,
@@ -1105,6 +1193,7 @@ def run_build(request_path: Path, result_path: Path) -> None:
             _render_inspection_png(shape, png_path, title=part_name, mesh=mesh)
 
         dfm_feats = _extract_dfm_features(shape)
+        interferences = _detect_assembly_interferences(shape) if solids > 1 else []
         metrics = {
             "is_valid": is_valid,
             "unit": "MM",
@@ -1126,6 +1215,8 @@ def run_build(request_path: Path, result_path: Path) -> None:
             "center_of_mass_mm": com,
             "holes": dfm_feats["holes"],
             "sharp_internal_edges": dfm_feats["sharp_internal_edges"],
+            "interferences": interferences,
+            "interference_count": len(interferences),
             "build123d_version": getattr(build123d, "__version__", "unknown"),
         }
 

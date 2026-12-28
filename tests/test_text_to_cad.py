@@ -1054,3 +1054,69 @@ def test_interrupted_artifact_commit_never_produces_mixed_version() -> None:
             assert not any(p.name.startswith(".tmp_") for p in builds_root.iterdir())
     finally:
         client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_assembly_interference_detection_dfm_and_auto_repair() -> None:
+    """回归验证：OCCT 装配体精确干涉检测能抓出穿模体积、DFM 标红扣分，并在 AI 装配生成闭环触发自动修复。"""
+    clashing_asm = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    a = Box(40, 40, 20)\n"
+        "    b = Pos(10, 0, 0) * Box(30, 20, 20)\n"
+        "    a.label = '底座'\n"
+        "    b.label = '滑块'\n"
+        "    return Compound(children=[a, b])\n"
+    )
+    clean_asm = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    a = Box(40, 40, 20)\n"
+        "    b = Pos(45, 0, 0) * Box(30, 20, 20)\n"
+        "    a.label = '底座'\n"
+        "    b.label = '滑块'\n"
+        "    return Compound(children=[a, b])\n"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_clash = execute_cad_script(clashing_asm, Path(tmp) / "clash", use_cache=False, preview_only=True)
+        assert r_clash.ok, r_clash.error
+        interferences = r_clash.metrics.get("interferences") or []
+        assert len(interferences) == 1
+        assert interferences[0]["part_a"] == "底座" and interferences[0]["part_b"] == "滑块"
+        assert interferences[0]["volume_mm3"] > 5000.0
+        dfm_clash = evaluate_dfm(r_clash.metrics, prompt="双件装配体")
+        assert any(c["code"] == "ASSEMBLY_INTERFERENCE" and c["level"] == "fail" for c in dfm_clash["checks"])
+
+        r_clean = execute_cad_script(clean_asm, Path(tmp) / "clean", use_cache=False, preview_only=True)
+        assert r_clean.ok, r_clean.error
+        assert r_clean.metrics.get("interferences") == []
+        dfm_clean = evaluate_dfm(r_clean.metrics, prompt="双件装配体")
+        assert any(c["code"] == "ASSEMBLY_INTERFERENCE_OK" and c["level"] == "pass" for c in dfm_clean["checks"])
+
+    # 验证 AI 装配体生成闭环：首版穿模自动触发 repair_cad_code，修复为无干涉装配体后验收通过
+    client = TestClient(app)
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.get_vlm_status",
+            return_value={"configured": False, "model": None},
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版装配体", clashing_asm, "deepseek-chat", [], {"prompt": 40, "completion": 40}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            return_value=("已消除滑块与底座穿模干涉", clean_asm),
+        ) as mock_repair,
+    ):
+        resp = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个底座和滑块装配体"})
+        assert resp.status_code == 200
+        data = resp.json()
+        try:
+            assert data["error"] is None
+            assert data["attempts"] == 2
+            assert mock_repair.call_count == 1
+            assert "穿模干涉" in str(mock_repair.call_args.kwargs.get("error") or "")
+            assert data["metrics"]["interferences"] == []
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{data['session_id']}")

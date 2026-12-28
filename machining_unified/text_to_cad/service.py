@@ -361,8 +361,13 @@ def create_from_template(template_id: str) -> dict[str, Any]:
     return _attach_mesh(session_id, session, mesh=run.mesh)
 
 
-def _check_geometry_integrity(res: SandboxResult, *, allow_multi_solid: bool = True) -> str | None:
-    """工业级几何体检门禁：拦截执行失败或代码未崩溃但几何异常的隐性错图（空实体、悬空分离实体、无效拓扑）。"""
+def _check_geometry_integrity(
+    res: SandboxResult,
+    *,
+    allow_multi_solid: bool = True,
+    check_interference: bool = False,
+) -> str | None:
+    """工业级几何体检门禁：拦截执行失败、空实体、悬空分离实体、无效拓扑及装配体严重穿模干涉。"""
     if not res.ok:
         return res.error or "建模脚本执行失败"
     solids = int((res.metrics or {}).get("solids") or 0)
@@ -375,6 +380,21 @@ def _check_geometry_integrity(res: SandboxResult, *, allow_multi_solid: bool = T
         )
     if not bool((res.metrics or {}).get("is_valid", True)):
         return "生成的 B-Rep 实体未通过 OpenCASCADE 有效性检验（可能存在自相交或非法倒角），请简化倒角/布尔运算。"
+    if check_interference and solids > 1:
+        interferences = [
+            c
+            for c in ((res.metrics or {}).get("interferences") or [])
+            if float(c.get("volume_mm3") or 0.0) >= 10.0
+        ]
+        if interferences:
+            pairs = "；".join(
+                f"{c.get('part_a')} 与 {c.get('part_b')} 重叠 {float(c.get('volume_mm3') or 0.0):.1f} mm³"
+                for c in interferences[:4]
+            )
+            return (
+                f"检测到装配体存在 {len(interferences)} 处严重实体穿模干涉：{pairs}。"
+                "请调整零件空间坐标或在配合件上补开避让沉孔/滑槽，消除实体重叠。"
+            )
     return None
 
 
@@ -504,7 +524,11 @@ def _run_generate_repair_loop(
 
     while True:
         visual_audit = None
-        defect = _check_geometry_integrity(run, allow_multi_solid=assembly_expected)
+        defect = _check_geometry_integrity(
+            run,
+            allow_multi_solid=assembly_expected,
+            check_interference=assembly_expected,
+        )
         if run.ok and defect is None and vlm_enabled:
             notify("vlm", f"编译通过，正在调用视觉大模型（{vlm_model_name}）进行四视图看图验收...")
             png_path = sdir / "inspection_4view.png"
