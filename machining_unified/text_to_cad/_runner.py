@@ -319,14 +319,26 @@ def _detect_assembly_interferences(
             except Exception:
                 vol = 0.0
             if vol >= min_clash_volume_mm3:
-                clashes.append(
-                    {
-                        "part_a": name_a,
-                        "part_b": name_b,
-                        "volume_mm3": round(vol, 2),
-                        "severity": "fail" if vol >= 10.0 else "warn",
-                    }
-                )
+                clash_bbox = None
+                try:
+                    cbb = common.bounding_box() if hasattr(common, "bounding_box") else None
+                    if cbb is not None:
+                        clash_bbox = {
+                            "x": [round(float(cbb.min.X), 1), round(float(cbb.max.X), 1)],
+                            "y": [round(float(cbb.min.Y), 1), round(float(cbb.max.Y), 1)],
+                            "z": [round(float(cbb.min.Z), 1), round(float(cbb.max.Z), 1)],
+                        }
+                except Exception:
+                    clash_bbox = None
+                entry: dict[str, Any] = {
+                    "part_a": name_a,
+                    "part_b": name_b,
+                    "volume_mm3": round(vol, 2),
+                    "severity": "fail" if vol >= 10.0 else "warn",
+                }
+                if clash_bbox is not None:
+                    entry["clash_bbox_mm"] = clash_bbox
+                clashes.append(entry)
 
     clashes.sort(key=lambda item: float(item["volume_mm3"]), reverse=True)
     return clashes[:15]

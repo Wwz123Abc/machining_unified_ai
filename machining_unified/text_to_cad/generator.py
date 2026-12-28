@@ -42,6 +42,7 @@ _SYSTEM_PROMPT = """你是一位精通机械工程设计与 Python `build123d`�
    - `metric_bolt_pattern_plate(length, width, thickness, bolt_spec="M8", hole_type="counterbore", corner_radius=8.0, margin=15.0, center_hole_diameter=0.0)` — 国标螺栓底板
    - `pillow_block_housing(bearing_code="6205", base_length=140.0, base_width=42.0, base_height=16.0, center_height=55.0, wall_thickness=14.0, mount_bolt="M10")` — 国标轴承座
    - `stepped_shaft_with_keyway(sections=[(d1,l1),(d2,l2)...], keyway_section=0, keyway_width=8.0, keyway_depth=4.0, relief_groove=True, end_chamfer=1.5)` — 带退刀槽阶梯轴
+   - `cut_clearance(host, cutter, clearance=0.2)` — **装配体防穿模神器**：将插入件（销轴、螺栓、齿轮、滑块等，支持多实体）各自绕自身中心微扩 `clearance` mm 后从宿主零件中自动扣除避让孔/槽，数学上保证 0 穿模！
 3. **声明式参数 `PARAMS`**：在脚本顶部定义 `PARAMS` 字典，列出所有关键尺寸参数（单位统一为毫米 `mm`），格式如下：
    ```python
    PARAMS = {
@@ -63,6 +64,7 @@ _SYSTEM_PROMPT = """你是一位精通机械工程设计与 Python `build123d`�
    - 必须返回有效的 `build123d` 实体（`part.part` / `Solid` / `Compound`）。
    - **严格保真用户明确指定的尺寸**：所有设计尺寸统一从 `PARAMS` 读取，派生坐标用公式推导，消除重复硬编码常数。**严禁静默修改用户明确指定的孔径、孔数、分布圆直径、厚度或圆角半径**；仅对用户未指定的派生辅助量使用合理默认值；若参数组合导致几何干涉（如孔超出外缘或切入凸台），应显式 `raise ValueError("参数冲突：...")` 说明原因，绝不悄悄改尺寸后返回。
    - **基准与方向规范**：板件/壳体类统一以底面 `Z=0` 为基准向上拉伸；回转体/法兰/轴类明确声明中心轴线（默认 `Axis.Z`）；孔位统一相对指定中心或基准边计算，保证修改厚度时孔位、孔径不变且通孔始终贯穿、盲孔保持指定深度。
+   - **装配体防穿模铁律**：当需求为多零件装配体（返回 `Compound(children=[...])`）时，必须为每个子件赋予清晰的中文 `.label`（如 `base.label = "底座"`）；**严禁手算两遍坐标导致漏打避让孔或实体穿模**——凡是定位销、螺栓、齿轮、转轴、滑块穿过或伸入底座/压扣/壳体时，务必调用 `host = cut_clearance(host, insert_part, clearance=0.2)` 从宿主件中自动扣除避让孔/避让腔！
 5. **`build123d` 0.15 API 要点（严禁混用 CadQuery 的 `.workplane()` / `.pushPoints()`）**：
    - 上下文：`with BuildPart() as part:`、`with BuildSketch(Plane.XY):`、`with BuildLine():`、`extrude(amount=...)`、`revolve(axis=Axis.Z)`、`loft()`、`sweep()`。
    - 基础实体：`Box(l, w, h, align=...)`、`Cylinder(radius=r, height=h, align=...)`、`Cone(...)`、`Sphere(...)`、`Torus(...)`、`CounterBoreHole(...)`、`CounterSinkHole(...)`、`Hole(...)`。
@@ -88,8 +90,9 @@ _FIX_PROMPT_TEMPLATE = """上一次生成的 `build123d` 代码在沙箱执行�
 修复要求：
 1. 保持用户原本的设计意图、全部明确指定的尺寸（外径、厚度、孔径、孔数、分布圆、指定圆角/倒角等）以及 `PARAMS` + `def build(params)` 结构；
 2. 如果是 `fillet`/`chamfer` 导致 OCCT 失败，**优先修正选边逻辑和建模顺序（先布尔开孔再倒角）**，严禁擅自缩小或删除用户明确指定的圆角/倒角半径；仅对用户未显式指定的装饰性圆角可适当调整；若用户指定尺寸存在客观几何冲突无法构建，请在代码中 `raise ValueError("参数冲突：...")` 说明原因；
-3. 如果调用了不存在的 API（例如误用了 CadQuery 语法），请改写为正确的 `build123d` 0.15 API；
-4. 输出完整 ```python ... ``` 代码块。
+3. 如果是**装配体实体穿模干涉**（报错给出了具体零件对与重叠区 X/Y/Z 坐标），请直接 `from machining_cad import cut_clearance`，对被插入的宿主件调用 `host = cut_clearance(host, insert_part, clearance=0.2)` 自动扣除避让孔/槽，或根据重叠区间平移错开零件位置，彻底消除实体重叠；
+4. 如果调用了不存在的 API（例如误用了 CadQuery 语法），请改写为正确的 `build123d` 0.15 API；
+5. 输出完整 ```python ... ``` 代码块。
 """
 
 

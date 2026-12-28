@@ -542,9 +542,90 @@ def stepped_shaft_with_keyway(
     return part.part
 
 
+def cut_clearance(host: Any, cutter: Any, clearance: float = 0.2) -> Any:
+    """装配体防穿模辅助函数：按每个插入子件自身中心微扩 clearance (mm) 后从宿主零件中扣除避让孔/腔。
+
+    - 支持 cutter 为单个 Solid/Part 或包含多个销/螺栓的 Compound；
+    - 每个独立 Solid 绕自身包围盒中心扩大，绝不偏移多销/多孔阵列的位置；
+    - 保留 host 原有的 label 属性。
+    """
+    if host is None or cutter is None:
+        return host
+    orig_label = getattr(host, "label", "")
+    clr = max(0.0, float(clearance))
+
+    try:
+        solids = list(cutter.solids()) if hasattr(cutter, "solids") else [cutter]
+    except Exception:
+        solids = [cutter]
+    if not solids:
+        return host
+
+    result = host
+    for sol in solids:
+        try:
+            hbb = result.bounding_box()
+            sbb = sol.bounding_box()
+            # 快速 AABB 过滤：不相交的子件直接跳过
+            if (
+                float(hbb.max.X) < float(sbb.min.X) - clr
+                or float(hbb.min.X) > float(sbb.max.X) + clr
+                or float(hbb.max.Y) < float(sbb.min.Y) - clr
+                or float(hbb.min.Y) > float(sbb.max.Y) + clr
+                or float(hbb.max.Z) < float(sbb.min.Z) - clr
+                or float(hbb.min.Z) > float(sbb.max.Z) + clr
+            ):
+                continue
+
+            tool = sol
+            if clr > 1e-4:
+                dx = max(float(sbb.max.X - sbb.min.X), 1e-3)
+                dy = max(float(sbb.max.Y - sbb.min.Y), 1e-3)
+                dz = max(float(sbb.max.Z - sbb.min.Z), 1e-3)
+                cx = (float(sbb.min.X) + float(sbb.max.X)) * 0.5
+                cy = (float(sbb.min.Y) + float(sbb.max.Y)) * 0.5
+                cz = (float(sbb.min.Z) + float(sbb.max.Z)) * 0.5
+                sx = (dx + 2.0 * clr) / dx
+                sy = (dy + 2.0 * clr) / dy
+                sz = (dz + 2.0 * clr) / dz
+                try:
+                    # 优先沿各轴围绕自身中心精确放大；若非均匀缩放受限则退化为最大轴等比缩放
+                    moved = sol.translate((-cx, -cy, -cz))
+                    expanded = moved.scale((sx, sy, sz))
+                    tool = expanded.translate((cx, cy, cz))
+                except Exception:
+                    try:
+                        s_uni = max(sx, sy, sz)
+                        tool = sol.translate((-cx, -cy, -cz)).scale(s_uni).translate((cx, cy, cz))
+                    except Exception:
+                        tool = sol
+            cut_res = result - tool
+            if cut_res is not None and bool(getattr(cut_res, "is_valid", True)):
+                result = cut_res
+            else:
+                fallback = result - sol
+                if fallback is not None and bool(getattr(fallback, "is_valid", True)):
+                    result = fallback
+        except Exception:
+            try:
+                fallback = result - sol
+                if fallback is not None:
+                    result = fallback
+            except Exception:
+                continue
+
+    if orig_label:
+        try:
+            result.label = orig_label
+        except Exception:
+            pass
+    return result
+
+
 __all__ = [
     "GB_BEARINGS",
     "GB_METRIC_BOLTS",
+    "cut_clearance",
     "gb_flange",
     "heatsink_base",
     "lookup_bearing",

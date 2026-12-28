@@ -361,13 +361,40 @@ def create_from_template(template_id: str) -> dict[str, Any]:
     return _attach_mesh(session_id, session, mesh=run.mesh)
 
 
+def _format_interference_defect(res: SandboxResult) -> str | None:
+    """将装配体严重穿模干涉（含精确重叠坐标区间）格式化为可直接指导 AI 修复的诊断文本。"""
+    if not res.ok:
+        return None
+    solids = int((res.metrics or {}).get("solids") or 0)
+    if solids <= 1:
+        return None
+    interferences = [
+        c
+        for c in ((res.metrics or {}).get("interferences") or [])
+        if float(c.get("volume_mm3") or 0.0) >= 10.0
+    ]
+    if not interferences:
+        return None
+    desc_items: list[str] = []
+    for c in interferences[:4]:
+        item = f"{c.get('part_a')} 与 {c.get('part_b')} 重叠 {float(c.get('volume_mm3') or 0.0):.1f} mm³"
+        cbb = c.get("clash_bbox_mm")
+        if isinstance(cbb, dict) and cbb.get("x") and cbb.get("y") and cbb.get("z"):
+            item += f"（重叠区 X:{cbb['x']} Y:{cbb['y']} Z:{cbb['z']} mm）"
+        desc_items.append(item)
+    return (
+        f"检测到装配体存在 {len(interferences)} 处实体穿模干涉：{'；'.join(desc_items)}。"
+        "请直接对被插入零件在对应重叠坐标处执行 Mode.SUBTRACT 补开避让孔/槽（留 0.1~0.2mm 间隙），"
+        "或调整其中一个零件的空间坐标使其错开，彻底消除实体重叠。"
+    )
+
+
 def _check_geometry_integrity(
     res: SandboxResult,
     *,
     allow_multi_solid: bool = True,
-    check_interference: bool = False,
 ) -> str | None:
-    """工业级几何体检门禁：拦截执行失败、空实体、悬空分离实体、无效拓扑及装配体严重穿模干涉。"""
+    """工业级硬几何门禁：拦截执行失败、空实体、非装配体悬空分离实体与无效 B-Rep 拓扑。"""
     if not res.ok:
         return res.error or "建模脚本执行失败"
     solids = int((res.metrics or {}).get("solids") or 0)
@@ -380,21 +407,6 @@ def _check_geometry_integrity(
         )
     if not bool((res.metrics or {}).get("is_valid", True)):
         return "生成的 B-Rep 实体未通过 OpenCASCADE 有效性检验（可能存在自相交或非法倒角），请简化倒角/布尔运算。"
-    if check_interference and solids > 1:
-        interferences = [
-            c
-            for c in ((res.metrics or {}).get("interferences") or [])
-            if float(c.get("volume_mm3") or 0.0) >= 10.0
-        ]
-        if interferences:
-            pairs = "；".join(
-                f"{c.get('part_a')} 与 {c.get('part_b')} 重叠 {float(c.get('volume_mm3') or 0.0):.1f} mm³"
-                for c in interferences[:4]
-            )
-            return (
-                f"检测到装配体存在 {len(interferences)} 处严重实体穿模干涉：{pairs}。"
-                "请调整零件空间坐标或在配合件上补开避让沉孔/滑槽，消除实体重叠。"
-            )
     return None
 
 
@@ -524,11 +536,11 @@ def _run_generate_repair_loop(
 
     while True:
         visual_audit = None
-        defect = _check_geometry_integrity(
-            run,
-            allow_multi_solid=assembly_expected,
-            check_interference=assembly_expected,
-        )
+        hard_defect = _check_geometry_integrity(run, allow_multi_solid=assembly_expected)
+        # 装配体穿模属于可自愈软门禁：有修复额度时带上精确重叠坐标让 AI 自动修复；
+        # 若修复额度已用尽且所有 B-Rep 实体合法有效，则放行交付模型并在 DFM 面板醒目标红告警，绝不让用户空手报错
+        clash_defect = _format_interference_defect(run) if (hard_defect is None and assembly_expected) else None
+        defect = hard_defect or (clash_defect if attempts <= MAX_REPAIR_ATTEMPTS else None)
         if run.ok and defect is None and vlm_enabled:
             notify("vlm", f"编译通过，正在调用视觉大模型（{vlm_model_name}）进行四视图看图验收...")
             png_path = sdir / "inspection_4view.png"
@@ -688,6 +700,20 @@ def generate_or_refine(
                 assistant_msg += f"\n（四视图视觉验收：{bound_audit['score']} 分 · {bound_audit.get('summary', '')}）"
             if attempts > 1:
                 assistant_msg += f"\n（经过 {attempts - 1} 次自动几何纠错后已通过编译与体检）"
+            rem_clashes = [
+                c
+                for c in ((run.metrics or {}).get("interferences") or [])
+                if float(c.get("volume_mm3") or 0.0) >= 10.0
+            ]
+            if rem_clashes:
+                clash_summary = "、".join(
+                    f"{c.get('part_a')}↔{c.get('part_b')}({float(c.get('volume_mm3') or 0.0):.1f}mm³)"
+                    for c in rem_clashes[:3]
+                )
+                assistant_msg += (
+                    f"\n⚠️ 已完成几何生成并尝试自动消除干涉，但仍残留 {len(rem_clashes)} 处装配穿模"
+                    f"（{clash_summary}），详见右侧 DFM 面板，可点击「完全炸开」排查或继续对话微调。"
+                )
             history.append({"role": "assistant", "content": assistant_msg, "timestamp": time.time()})
             with _get_session_lock(session_id):
                 latest = _load_session(session_id) if _session_meta_path(session_id).is_file() else session

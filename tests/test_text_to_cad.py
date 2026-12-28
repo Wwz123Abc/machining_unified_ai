@@ -1116,7 +1116,62 @@ def test_assembly_interference_detection_dfm_and_auto_repair() -> None:
             assert data["error"] is None
             assert data["attempts"] == 2
             assert mock_repair.call_count == 1
-            assert "穿模干涉" in str(mock_repair.call_args.kwargs.get("error") or "")
+            err_passed = str(mock_repair.call_args.kwargs.get("error") or "")
+            assert "穿模干涉" in err_passed and "重叠区 X:" in err_passed
             assert data["metrics"]["interferences"] == []
         finally:
             client.delete(f"/api/text-to-cad/sessions/{data['session_id']}")
+
+    # 验证软门禁兜底：3 次尝试后仍残留装配穿模但 B-Rep 有效 -> 不空手报错，成功交付模型并在 DFM 标红提示
+    with (
+        patch(
+            "machining_unified.text_to_cad.service.get_vlm_status",
+            return_value={"configured": False, "model": None},
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版装配体", clashing_asm, "deepseek-chat", [], {"prompt": 40, "completion": 40}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            side_effect=[("尝试修复1", clashing_asm), ("尝试修复2", clashing_asm)],
+        ),
+    ):
+        resp2 = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个底座和滑块装配体"})
+        assert resp2.status_code == 200
+        d2 = resp2.json()
+        try:
+            assert d2["error"] is None
+            assert d2["attempts"] == 3
+            assert d2["build_id"]
+            assert d2["mesh"] is not None
+            assert any(c["code"] == "ASSEMBLY_INTERFERENCE" and c["level"] == "fail" for c in d2["dfm"]["checks"])
+            assert any("仍残留" in str(h.get("content") or "") for h in d2["history"] if h.get("role") == "assistant")
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{d2['session_id']}")
+
+
+def test_cut_clearance_eliminates_assembly_clash() -> None:
+    """回归验证：cut_clearance 能对 4 根 Ø6 定位销各自原位扣除避让孔，将穿模装配体彻底清零。"""
+    code = (
+        "from build123d import *\n"
+        "from machining_cad import cut_clearance\n"
+        "def build(params):\n"
+        "    clamp = Box(80, 60, 10, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "    clamp.label = '压扣'\n"
+        "    with BuildPart() as pin_p:\n"
+        "        with Locations((25, 18, -2), (-25, 18, -2), (25, -18, -2), (-25, -18, -2)):\n"
+        "            Cylinder(radius=3.0, height=16.0, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "    pins = pin_p.part\n"
+        "    pins.label = '定位销'\n"
+        "    clamp = cut_clearance(clamp, pins, clearance=0.2)\n"
+        "    return Compound(children=[clamp, pins])\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        r = execute_cad_script(code, Path(tmp) / "cleared", use_cache=False, preview_only=True)
+        assert r.ok, r.error
+        assert r.metrics["is_valid"] is True
+        assert r.metrics["solids"] == 5
+        assert r.metrics.get("interferences") == []
+        dfm = evaluate_dfm(r.metrics, prompt="压扣定位销装配体")
+        assert any(c["code"] == "ASSEMBLY_INTERFERENCE_OK" and c["level"] == "pass" for c in dfm["checks"])
