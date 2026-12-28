@@ -303,16 +303,15 @@ def test_industrial_unify_xcaf_brep_cache_and_4view_png() -> None:
 
 def test_preview_only_rebuild_and_on_demand_materialization() -> None:
     """验证预览/导出分离：preview_only=True 拖动滑块时不写 STEP，点击下载时透明按需补算。"""
-    from machining_unified.text_to_cad.service import _session_dir
+    from machining_unified.text_to_cad.service import _artifact_dir, _load_session
 
     client = TestClient(app)
 
     tpl = client.post("/api/text-to-cad/templates/flange")
     assert tpl.status_code == 200, tpl.text
     sid = tpl.json()["session_id"]
-    sdir = _session_dir(sid)
     try:
-        # 滑块预览模式重算：应删除旧 STEP 以避免脏数据，但仍返回 exports.step=True（延迟物化）
+        # 滑块预览模式重算：当前产物目录不写 STEP，但仍返回 exports.step=True（延迟物化）
         reb = client.post(
             f"/api/text-to-cad/sessions/{sid}/rebuild",
             json={"params": {"outer_diameter": 136.0}, "preview_only": True},
@@ -321,13 +320,13 @@ def test_preview_only_rebuild_and_on_demand_materialization() -> None:
         rdata = reb.json()
         assert rdata["exports"]["step"] is True
         assert rdata["exports"].get("deferred") is True
-        assert not (sdir / "model.step").is_file()
+        assert not (_artifact_dir(sid, _load_session(sid)) / "model.step").is_file()
 
         # 点击下载 STEP 时应透明触发全量补算并返回合法 STEP 文件
         dl = client.get(f"/api/text-to-cad/sessions/{sid}/download/step")
         assert dl.status_code == 200
         assert "ISO-10303-21" in dl.text
-        assert (sdir / "model.step").is_file()
+        assert (_artifact_dir(sid, _load_session(sid)) / "model.step").is_file()
     finally:
         client.delete(f"/api/text-to-cad/sessions/{sid}")
 
@@ -642,7 +641,7 @@ def test_explicit_dimension_fidelity_and_conflict_rejection() -> None:
 def test_cache_aba_switch_and_preview_export_consistency() -> None:
     """回归验证：A -> B -> A 缓存命中后四视图 PNG 与 STEP 一致，preview_only 调参后下载与当前参数一致。"""
     from build123d import import_step
-    from machining_unified.text_to_cad.service import _read_inspection_png_key, _session_dir
+    from machining_unified.text_to_cad.service import _artifact_dir, _load_session, _read_inspection_png_key
 
     client = TestClient(app)
     tpl = client.post("/api/text-to-cad/templates/flange")
@@ -653,7 +652,6 @@ def test_cache_aba_switch_and_preview_export_consistency() -> None:
     a_params.update({"outer_diameter": 120.0, "bolt_count": 6})
     b_params = dict(a_params)
     b_params.update({"outer_diameter": 150.0, "bolt_count": 8})
-    sdir = _session_dir(sid)
 
     try:
         # A (outer=120, bolts=6) 完整构建并生成四视图 PNG
@@ -665,7 +663,7 @@ def test_cache_aba_switch_and_preview_export_consistency() -> None:
         a_build_key = a1_resp.json()["build_key"]
         png_a1 = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
         assert png_a1.status_code == 200 and len(png_a1.content) > 1000
-        assert _read_inspection_png_key(sdir) == a_build_key
+        assert _read_inspection_png_key(_artifact_dir(sid, _load_session(sid))) == a_build_key
 
         # 切换到 B (outer=150, bolts=8) 并生成四视图 PNG
         b_resp = client.post(
@@ -678,7 +676,7 @@ def test_cache_aba_switch_and_preview_export_consistency() -> None:
         assert b_build_key != a_build_key
         png_b = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
         assert png_b.status_code == 200
-        assert _read_inspection_png_key(sdir) == b_build_key
+        assert _read_inspection_png_key(_artifact_dir(sid, _load_session(sid))) == b_build_key
 
         # 切回 A (outer=120, bolts=6) 命中缓存
         a2_resp = client.post(
@@ -692,7 +690,7 @@ def test_cache_aba_switch_and_preview_export_consistency() -> None:
         # 缓存恢复后旧 B 图必须已被清除，再次获取四视图应重绘并绑定 A 的 build_key
         png_a2 = client.get(f"/api/text-to-cad/sessions/{sid}/inspection.png")
         assert png_a2.status_code == 200
-        assert _read_inspection_png_key(sdir) == a_build_key
+        assert _read_inspection_png_key(_artifact_dir(sid, _load_session(sid))) == a_build_key
         assert png_a2.content != png_b.content
 
         # 回读下载的 STEP 外径应严格为 120mm
@@ -802,12 +800,21 @@ def test_review_p0_failed_session_export_and_mesh_isolation() -> None:
             bb = import_step(str(sp)).bounding_box()
             assert abs((bb.max.X - bb.min.X) - 120.0) < 0.2
 
-        # 兼容有效旧会话：移除 build_key/materialized_build_key 但保留有效 code 与磁盘 STEP/STL，仍可正常下载
+        # 兼容有效旧会话：移除 build_key/materialized_build_key/artifact_dir 并将旧 STEP/STL 放回根目录，仍可正常下载
+        import shutil
+        from machining_unified.text_to_cad.service import _artifact_dir
+
         legacy = _load_session(sid)
+        old_adir = _artifact_dir(sid, legacy)
+        sdir_root = _session_dir(sid)
+        if old_adir != sdir_root:
+            shutil.copy2(old_adir / "model.step", sdir_root / "model.step")
+            shutil.copy2(old_adir / "model.stl", sdir_root / "model.stl")
         legacy.pop("build_key", None)
         legacy.pop("materialized_build_key", None)
+        legacy.pop("artifact_dir", None)
         _save_session(sid, legacy)
-        assert (_session_dir(sid) / "model.step").is_file()
+        assert (sdir_root / "model.step").is_file()
         assert client.get(f"/api/text-to-cad/sessions/{sid}/download/step").status_code == 200
     finally:
         client.delete(f"/api/text-to-cad/sessions/{sid}")
@@ -951,3 +958,99 @@ def test_review_p1_small_positive_hub_and_chamfer_fidelity() -> None:
         )
         assert r_ch0.ok and r_ch005.ok
         assert r_ch005.metrics["volume_mm3"] < r_ch0.metrics["volume_mm3"]
+
+
+def test_concurrent_visual_audit_does_not_overwrite_newer_rebuild() -> None:
+    """并发回归：视觉审图进行期间并发执行参数重建，旧审图返回后不得覆盖新模型或挂上旧评分。"""
+    import threading
+    from machining_unified.text_to_cad.service import rebuild_session, run_visual_audit_for_session
+
+    client = TestClient(app)
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    sid = tpl.json()["session_id"]
+
+    entered_vlm = threading.Event()
+    release_vlm = threading.Event()
+    audit_result_holder: dict = {}
+
+    def _slow_vlm(*args, **kwargs):
+        entered_vlm.set()
+        assert release_vlm.wait(timeout=15.0), "等待主线程重建超时"
+        return {"enabled": True, "model": "mock-vlm", "approved": True, "score": 98, "issues": [], "summary": "old 120mm"}
+
+    try:
+        with patch("machining_unified.text_to_cad.service.critique_four_view_png", side_effect=_slow_vlm):
+            t = threading.Thread(target=lambda: audit_result_holder.update(run_visual_audit_for_session(sid)))
+            t.start()
+            assert entered_vlm.wait(timeout=15.0), "VLM 线程未进入审图"
+
+            # 在 VLM 阻塞期间，并发将外径从 120mm 重建为 150mm
+            rebuilt = rebuild_session(sid, params={"outer_diameter": 150.0})
+            new_bk = rebuilt["build_key"]
+            assert rebuilt["metrics"]["bbox_mm"]["x"] == 150.0
+
+            # 放行旧 VLM 审图完成
+            release_vlm.set()
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+        # 验证最终磁盘会话仍为 150mm 新模型，且未挂上旧 98 分
+        latest = client.get(f"/api/text-to-cad/sessions/{sid}").json()
+        assert latest["build_key"] == new_bk
+        assert latest["metrics"]["bbox_mm"]["x"] == 150.0
+        assert latest["visual_audit"] is None
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_interrupted_artifact_commit_never_produces_mixed_version() -> None:
+    """原子性回归：候选文件提交中途抛异常中断，原版本 STEP/STL/mesh 必须 100% 一致且不残留临时目录。"""
+    import shutil as _shutil
+    from machining_unified.text_to_cad.service import _load_session, _session_dir, rebuild_session
+
+    client = TestClient(app)
+    tpl = client.post("/api/text-to-cad/templates/flange")
+    assert tpl.status_code == 200
+    orig = tpl.json()
+    sid = orig["session_id"]
+    orig_bk = orig["build_key"]
+    orig_adir = _load_session(sid).get("artifact_dir")
+    orig_mesh = orig["mesh"]
+    orig_step = client.get(f"/api/text-to-cad/sessions/{sid}/download/step").content
+    orig_stl = client.get(f"/api/text-to-cad/sessions/{sid}/download/stl").content
+
+    real_copy2 = _shutil.copy2
+    call_count = {"n": 0}
+
+    def _flaky_copy2(src, dst, *args, **kwargs):
+        # 仅拦截往 builds/.tmp_* 写入时的第 2 个文件，模拟提交中途磁盘满/崩溃
+        if ".tmp_" in str(dst):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                raise OSError("simulated disk full during commit")
+        return real_copy2(src, dst, *args, **kwargs)
+
+    try:
+        with patch("machining_unified.text_to_cad.service.shutil.copy2", side_effect=_flaky_copy2):
+            failed = False
+            try:
+                rebuild_session(sid, params={"outer_diameter": 150.0}, preview_only=False)
+            except OSError as exc:
+                failed = "simulated disk full" in str(exc)
+            assert failed, "应当触发模拟提交中断异常"
+
+        # 验证 session 指针、STEP、STL、mesh 与中断前 100% 一致，无混合版本
+        after = _load_session(sid)
+        assert after["build_key"] == orig_bk
+        assert after.get("artifact_dir") == orig_adir
+        assert client.get(f"/api/text-to-cad/sessions/{sid}").json()["mesh"] == orig_mesh
+        assert client.get(f"/api/text-to-cad/sessions/{sid}/download/step").content == orig_step
+        assert client.get(f"/api/text-to-cad/sessions/{sid}/download/stl").content == orig_stl
+
+        # 验证 builds/ 下无残留 .tmp_* 目录
+        builds_root = _session_dir(sid) / "builds"
+        if builds_root.is_dir():
+            assert not any(p.name.startswith(".tmp_") for p in builds_root.iterdir())
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
