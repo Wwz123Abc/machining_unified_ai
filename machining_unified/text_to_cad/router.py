@@ -85,6 +85,39 @@ def run_cleanup(
     return t2c_service.cleanup_expired_sessions(max_age_days=max_age_days, max_sessions=max_sessions)
 
 
+@router.post("/refine-prompt")
+def refine_prompt_endpoint(req: GenerateRequest) -> dict[str, Any]:
+    """将用户口语化描述一键润色为结构化 5 段式工业级 CAD 提示词（自动补全基准、正反面与国标参数）。"""
+    from machining_unified.text_to_cad.generator import refine_cad_prompt
+
+    has_existing = False
+    current_title: str | None = None
+    if req.session_id:
+        try:
+            sess = t2c_service.get_session(req.session_id)
+            has_existing = bool(str(sess.get("code") or "").strip())
+            current_title = str(sess.get("title") or "") or None
+        except Exception:
+            has_existing = False
+    try:
+        refined, used_model, kb_tags = refine_cad_prompt(
+            req.prompt,
+            model_id=req.model_id,
+            has_existing_model=has_existing,
+            current_title=current_title,
+        )
+        return {
+            "refined_prompt": refined,
+            "model_id": used_model,
+            "kb_tags": kb_tags,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Text-to-CAD 提示词润色失败")
+        raise HTTPException(status_code=500, detail=f"提示词润色失败：{exc}") from exc
+
+
 @router.post("/generate")
 def generate_model(req: GenerateRequest, request: Request) -> dict[str, Any]:
     client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (

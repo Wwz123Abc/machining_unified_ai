@@ -76,9 +76,11 @@ function initScene() {
   camera.up.set(0, 0, 1);
   camera.position.set(1.9, -2.1, 1.5);
 
-  renderer = new THREE.WebGLRenderer({ canvas: canvas.value, antialias: true });
+  renderer = new THREE.WebGLRenderer({ canvas: canvas.value, antialias: true, powerPreference: "high-performance" });
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
   renderer.localClippingEnabled = true;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
 
   scene.add(new THREE.AmbientLight(0xd8eef8, 0.55));
   scene.add(new THREE.HemisphereLight(0xeef8ff, 0x1a2d3a, 0.65));
@@ -229,13 +231,13 @@ function buildPartGroup(
 
   const material = new THREE.MeshStandardMaterial({
     color: colorHex,
-    metalness: 0.25,
-    roughness: 0.42,
+    metalness: 0.3,
+    roughness: 0.38,
     flatShading: true,
     side: THREE.DoubleSide,
     polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
+    polygonOffsetFactor: 1.5,
+    polygonOffsetUnits: 1.5,
   });
   const solid = new THREE.Mesh(geometry, material);
   solid.userData.partName = name;
@@ -246,9 +248,9 @@ function buildPartGroup(
     const edgeGeom = new THREE.BufferGeometry();
     edgeGeom.setAttribute("position", new THREE.Float32BufferAttribute(edges, 3));
     const edgeMat = new THREE.LineBasicMaterial({
-      color: 0xbceeff,
+      color: 0xdcf4ff,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.86,
     });
     lines = new THREE.LineSegments(edgeGeom, edgeMat);
     grp.add(lines);

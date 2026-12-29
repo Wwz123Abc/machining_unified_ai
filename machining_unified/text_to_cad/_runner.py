@@ -195,11 +195,12 @@ def _tessellate_single(
     cz: float,
     scale: float,
     max_dim: float,
-    max_triangles: int = 120000,
+    max_triangles: int = 180000,
 ) -> tuple[list[float], list[int], list[float]]:
-    """在共享归一化坐标系下离散化单个形状为 (vertices, indices, edges)。"""
-    tolerance = max(max_dim * 0.002, 0.05)
-    raw_verts, raw_tris = shape.tessellate(tolerance, angular_tolerance=0.15)
+    """在共享归一化坐标系下高精度离散化单个形状为 (vertices, indices, edges)。"""
+    # 工业级自适应弦高容差（上限 0.10mm，较原 0.002*max_dim 精细 4 倍，小圆孔/倒角/密封槽不再多边形化）
+    tolerance = min(max(max_dim * 0.0005, 0.015), 0.10)
+    raw_verts, raw_tris = shape.tessellate(tolerance, angular_tolerance=0.08)
 
     step = max(1, len(raw_tris) // max_triangles) if len(raw_tris) > max_triangles else 1
     vertices: list[float] = []
@@ -209,32 +210,35 @@ def _tessellate_single(
         i0, i1, i2 = raw_tris[t_i]
         for idx in (i0, i1, i2):
             v = raw_verts[idx]
-            vertices.append(round((float(v.X) - cx) * scale, 4))
-            vertices.append(round((float(v.Y) - cy) * scale, 4))
-            vertices.append(round((float(v.Z) - cz) * scale, 4))
+            vertices.append(round((float(v.X) - cx) * scale, 5))
+            vertices.append(round((float(v.Y) - cy) * scale, 5))
+            vertices.append(round((float(v.Z) - cz) * scale, 5))
         indices.extend((v_idx, v_idx + 1, v_idx + 2))
         v_idx += 3
 
     edge_segments: list[float] = []
     try:
         all_edges = list(shape.edges())
-        for edge in all_edges[:1500]:
+        for edge in all_edges[:4000]:
             length = float(edge.length)
             if length <= 1e-5:
                 continue
             geom_type = str(edge.geom_type)
-            samples = 2 if "LINE" in geom_type.upper() else min(24, max(8, int(length / max(max_dim * 0.02, 1.0))))
+            if "LINE" in geom_type.upper():
+                samples = 2
+            else:
+                samples = min(48, max(16, int(length / max(max_dim * 0.008, 0.4))))
             pts = [edge.position_at(i / (samples - 1)) for i in range(samples)]
             for k in range(len(pts) - 1):
                 p0, p1 = pts[k], pts[k + 1]
                 edge_segments.extend(
                     (
-                        round((float(p0.X) - cx) * scale, 4),
-                        round((float(p0.Y) - cy) * scale, 4),
-                        round((float(p0.Z) - cz) * scale, 4),
-                        round((float(p1.X) - cx) * scale, 4),
-                        round((float(p1.Y) - cy) * scale, 4),
-                        round((float(p1.Z) - cz) * scale, 4),
+                        round((float(p0.X) - cx) * scale, 5),
+                        round((float(p0.Y) - cy) * scale, 5),
+                        round((float(p0.Z) - cz) * scale, 5),
+                        round((float(p1.X) - cx) * scale, 5),
+                        round((float(p1.Y) - cy) * scale, 5),
+                        round((float(p1.Z) - cz) * scale, 5),
                     )
                 )
     except Exception:

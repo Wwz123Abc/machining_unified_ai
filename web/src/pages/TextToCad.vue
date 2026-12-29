@@ -21,6 +21,7 @@ import {
   getInspectionPngUrl,
   loadSessionById,
   rebuildCadSession,
+  refineCadPrompt,
   revertSessionVersion,
   runVisualAudit,
   searchSimilarParts,
@@ -53,6 +54,8 @@ const selectedModelId = ref<string>("");
 const selectedMaterialId = ref<string>("steel45");
 
 const promptInput = ref("");
+const lastRawPrompt = ref("");
+const refiningPrompt = ref(false);
 const codeDraft = ref("");
 const paramValues = ref<Record<string, number | boolean>>({});
 const activeRightTab = ref<"params" | "dfm" | "code" | "versions" | "similar">("params");
@@ -406,9 +409,37 @@ async function onLoadTemplate(tpl: CadTemplateItem) {
   }
 }
 
+async function onRefinePrompt() {
+  const text = promptInput.value.trim();
+  if (!text || isBusy.value || refiningPrompt.value) return;
+  refiningPrompt.value = true;
+  try {
+    const res = await refineCadPrompt(
+      text,
+      session.value?.session_id || null,
+      selectedModelId.value || null,
+    );
+    lastRawPrompt.value = text;
+    promptInput.value = res.refined_prompt;
+    const kbNote = res.kb_tags?.length ? `（已补全：${res.kb_tags.slice(0, 2).join("、")}）` : "";
+    ElMessage.success(`提示词已润色${kbNote}，可微调后直接发送`);
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    refiningPrompt.value = false;
+  }
+}
+
+function onRestoreRawPrompt() {
+  if (!lastRawPrompt.value) return;
+  promptInput.value = lastRawPrompt.value;
+  lastRawPrompt.value = "";
+}
+
 async function onGenerate() {
   const text = promptInput.value.trim();
-  if (!text || isBusy.value) return;
+  if (!text || isBusy.value || refiningPrompt.value) return;
+  lastRawPrompt.value = "";
   generating.value = true;
   streamStage.value = "kb";
   streamStageText.value = "正在连接建模服务并检索国标知识库...";
@@ -878,9 +909,37 @@ onBeforeUnmount(() => {
             <span class="composer-hint">
               build123d {{ status?.build123d_version || "" }} · 热核 · 国标 RAG
             </span>
-            <el-button type="primary" size="small" :loading="generating" :disabled="!promptInput.trim() || rebuilding" @click="onGenerate">
-              发送
-            </el-button>
+            <div class="composer-btn-group">
+              <el-button
+                v-if="lastRawPrompt"
+                size="small"
+                text
+                :disabled="generating || rebuilding || refiningPrompt"
+                @click="onRestoreRawPrompt"
+              >
+                还原原文
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                type="info"
+                :loading="refiningPrompt"
+                :disabled="!promptInput.trim() || generating || rebuilding"
+                title="自动将大白话补全为含基准坐标系、正反面分工、防干涉约束与国标尺寸的工业级提示词"
+                @click="onRefinePrompt"
+              >
+                ✨ AI 润色
+              </el-button>
+              <el-button
+                type="primary"
+                size="small"
+                :loading="generating"
+                :disabled="!promptInput.trim() || rebuilding || refiningPrompt"
+                @click="onGenerate"
+              >
+                发送
+              </el-button>
+            </div>
           </div>
         </div>
       </template>
@@ -2293,6 +2352,14 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+
+.composer-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .composer-hint {

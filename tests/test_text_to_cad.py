@@ -1220,3 +1220,20 @@ def test_geometry_audit_facts_detects_holes_z_layers_and_partial_holes() -> None
         assert "Ø10.0mm × 2个" in vlm_text
         assert "非完整圆柱孔" in vlm_text
         assert "Z=10.0mm" in vlm_text
+
+
+def test_refine_prompt_endpoint() -> None:
+    """回归验证：AI 提示词润色接口正常返回 5 段式工业提示词与国标标签。"""
+    client = TestClient(app)
+    with patch(
+        "machining_unified.text_to_cad.generator._invoke_chat",
+        return_value=("【零件类型】单件精密支架\n【总体尺寸与基准】80×50×12mm，底面Z=0", 120, 90),
+    ):
+        resp = client.post(
+            "/api/text-to-cad/refine-prompt",
+            json={"prompt": "画个80x50带M6沉头孔的安装板"},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "【零件类型】" in data["refined_prompt"]
+        assert "GB/T 5277 螺栓过孔与沉头孔" in data["kb_tags"]

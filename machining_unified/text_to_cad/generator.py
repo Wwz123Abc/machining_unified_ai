@@ -431,3 +431,63 @@ def repair_cad_code(
     if not code:
         raise RuntimeError(f"自动修复未能生成有效代码：{reply[:200]}")
     return summary or "已自动修复建模脚本中的几何/语法错误。", code
+
+
+_REFINE_PROMPT_SYSTEM = """你是一位资深的机械 CAD 工程师与参数化建模提示词专家。
+你的任务是把用户随口写的一两句大白话零件描述，润色改写为结构清晰、无歧义、可直接用于 OpenCASCADE / build123d 工业级参数化建模的【5 段式工程提示词】。
+
+严格规则：
+1. **100% 保留用户已明确指定的所有数值、孔数、标准型号与结构要求**，绝不擅自修改或删减用户尺寸；
+2. 仅对用户遗漏但建模必须明确的工程细节做合理补全：
+   - 明确是【单零件】还是【多零件装配体】；
+   - 明确【基准坐标系】（板件/壳体底面 Z=0、中心在 (0,0)；回转件轴线沿 Z 轴）；
+   - 明确每个特征所在【正/背/侧面】，防止特征挖反面或重叠打架；
+   - 若涉及孔/槽/密封圈，明确孔距避让关系（如避开四角定位销）、密封槽四角加圆角；若为多零件装配体，明确提醒用 `cut_clearance` 自动扣除避让腔防止穿模；
+   - 列出 5~8 个建议滑块可调的关键尺寸参数；
+3. 如果用户是在**已有模型基础上做局部修改**，则输出简洁精准的【增量修改指令】（只写明要改的特征、所在面、精确坐标/尺寸与避让约束，不要重写整份全新零件描述）；
+4. **只输出润色后的纯中文提示词文本**，不要输出 Python 代码，不要使用 Markdown 标题符号 `##` 或 `**`，直接用【零件类型】【总体尺寸与基准】【分面/分段特征】【防干涉与倒角】【可调参数】分段即可，总字数控制在 220~420 字，精炼直接。
+"""
+
+
+def refine_cad_prompt(
+    raw_prompt: str,
+    *,
+    model_id: str | None = None,
+    has_existing_model: bool = False,
+    current_title: str | None = None,
+) -> tuple[str, str, list[str]]:
+    """将用户口语化描述润色为结构化工业级 CAD 工程提示词，返回 (润色后提示词, 使用模型 ID, 命中标准标签)。"""
+    text = raw_prompt.strip()
+    if not text:
+        raise ValueError("请先输入需要润色的零件描述")
+
+    # 润色为轻量文本任务：若用户当前选了耗时较长的推理模型，优先切到快速非推理模型（如 deepseek-chat）以 3~5 秒返回
+    cfg = resolve_model_config(model_id)
+    if cfg.is_reasoning:
+        fast_candidates = [c for c in _build_model_registry() if c.configured and not c.is_reasoning]
+        if fast_candidates:
+            cfg = fast_candidates[0]
+
+    kb_context, kb_tags = retrieve_engineering_context(text)
+    sys_text = _REFINE_PROMPT_SYSTEM
+    if kb_context:
+        sys_text = f"{_REFINE_PROMPT_SYSTEM}\n\n可参考的国标尺寸速查（仅在用户提到对应标准件时引用）：\n{kb_context[:1400]}"
+
+    if has_existing_model:
+        user_msg = (
+            f"当前已有模型「{current_title or '现有零件'}」，用户希望在此基础上做局部修改。\n"
+            f"用户原始修改描述：{text}\n\n"
+            "请将其润色为清晰、防干涉、保留原骨架的增量修改工程指令："
+        )
+    else:
+        user_msg = f"用户原始需求：{text}\n\n请将其润色为 5 段式工业级 CAD 工程提示词："
+
+    reply, _, _ = _invoke_chat(
+        cfg,
+        [{"role": "system", "content": sys_text}, {"role": "user", "content": user_msg}],
+        temperature=0.25,
+    )
+    cleaned = _clean_summary_text(reply).strip()
+    if not cleaned:
+        raise RuntimeError("AI 润色未返回有效内容，请重试")
+    return cleaned, cfg.id, kb_tags

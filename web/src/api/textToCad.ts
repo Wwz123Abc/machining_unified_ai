@@ -245,6 +245,21 @@ export function generateCadModel(
   });
 }
 
+export function refineCadPrompt(
+  prompt: string,
+  sessionId?: string | null,
+  modelId?: string | null,
+): Promise<{ refined_prompt: string; model_id: string; kb_tags: string[] }> {
+  return requestJson<{ refined_prompt: string; model_id: string; kb_tags: string[] }>(
+    "/api/text-to-cad/refine-prompt",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, session_id: sessionId || null, model_id: modelId || null }),
+    },
+  );
+}
+
 export interface EnterpriseMetrics {
   window_days: number;
   generations: {
