@@ -24,6 +24,11 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from machining_unified.config.paths import PROJECT_ROOT
+from machining_unified.text_to_cad.drawing_vision import (
+    MAX_DRAWING_IMAGES,
+    _encode_image_for_vlm,
+    format_extracted_dims_for_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +126,11 @@ def critique_four_view_png(
     png_path: Path,
     user_prompt: str,
     metrics: dict[str, Any],
+    *,
+    reference_image_paths: list[Path] | None = None,
+    extracted_dims: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """调用多模态视觉模型对四视图工程图进行自动看图验收。"""
+    """调用多模态视觉模型对四视图工程图进行自动看图验收（有参考工程图时启用双图对照验收）。"""
     cfg = get_vlm_status()
     if not cfg["configured"]:
         return {
@@ -143,30 +151,42 @@ def critique_four_view_png(
             "model": cfg["model"],
         }
 
+    valid_refs = [Path(p) for p in (reference_image_paths or []) if Path(p).is_file()][:MAX_DRAWING_IMAGES]
     try:
         b64_img = base64.b64encode(png_path.read_bytes()).decode("ascii")
-        client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"], timeout=20.0, max_retries=0)
+        timeout_sec = 35.0 if valid_refs else 20.0
+        client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"], timeout=timeout_sec, max_retries=0)
         bbox = metrics.get("bbox_mm") or {}
         audit_text = _format_geometry_audit_for_vlm(metrics)
+        dims_text = format_extracted_dims_for_prompt(extracted_dims)
+        ref_note = (
+            f"本次提供 {len(valid_refs)} 张【用户原始参考工程图】（前 {len(valid_refs)} 张图片）"
+            "以及 1 张【系统生成 3D 模型的四视图工程投影图】（最后 1 张图片）。"
+            "请逐项对比参考工程图与生成模型四视图的外形轮廓、台阶/平台高度、孔位分布、沉孔深度、侧面结构与比例是否一致，发现明显差异必须判 approved=false。\n"
+            if valid_refs
+            else ""
+        )
         info_text = (
-            f"用户原始需求：{user_prompt}\n"
+            f"{ref_note}"
+            f"用户设计需求/融合规格：{user_prompt}\n"
             f"实测外包尺寸：{bbox.get('x')} × {bbox.get('y')} × {bbox.get('z')} mm，"
             f"实体数：{metrics.get('solids')}。\n"
+            f"{(dims_text + chr(10)) if dims_text else ''}"
             f"【OCCT 最终实体实测事实】\n{audit_text}\n"
-            "请结合四视图与上述 OCCT 实测事实严格逐项核对需求，并输出 JSON。"
+            "请结合图片与上述 OCCT 实测事实严格逐项核对需求，并输出 JSON。"
         )
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": info_text}]
+        for ref_path in valid_refs:
+            ref_b64 = _encode_image_for_vlm(ref_path, max_edge=1400)
+            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{ref_b64}"}})
+        user_content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}})
+
         resp = client.chat.completions.create(
             model=cfg["model"],
             temperature=0.1,
             messages=[
                 {"role": "system", "content": _CRITIC_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": info_text},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
-                    ],
-                },
+                {"role": "user", "content": user_content},
             ],
         )
         raw = (resp.choices[0].message.content or "").strip()
@@ -179,6 +199,7 @@ def critique_four_view_png(
             "summary": str(parsed.get("summary") or "视觉验收完成"),
             "issues": [str(x) for x in (parsed.get("issues") or [])][:5],
             "model": cfg["model"],
+            "reference_count": len(valid_refs),
         }
     except Exception as exc:  # noqa: BLE001 - 外部 VLM 边界，降级不阻断主流程
         logger.warning("多视角视觉自检调用失败，已安全降级跳过", exc_info=True)
@@ -189,4 +210,5 @@ def critique_four_view_png(
             "summary": f"视觉验收服务暂不可用（已降级放行）：{exc}",
             "issues": [],
             "model": cfg["model"],
+            "reference_count": len(valid_refs),
         }

@@ -1237,3 +1237,312 @@ def test_refine_prompt_endpoint() -> None:
         data = resp.json()
         assert "【零件类型】" in data["refined_prompt"]
         assert "GB/T 5277 螺栓过孔与沉头孔" in data["kb_tags"]
+
+
+def test_drawing_upload_png_pdf_limits_and_invalid_files() -> None:
+    """回归验证：工程图上传支持 PNG/PDF（含矢量标注提取）、合计上限 4 张、非法格式与损坏文件拦截。"""
+    import io
+    from PIL import Image
+    import pymupdf
+
+    client = TestClient(app)
+
+    # 1. PNG 上传（高分辨率保留 + 缩略图生成）
+    buf = io.BytesIO()
+    Image.new("RGB", (1800, 1200), color=(255, 255, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    r_png = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("holder_top.png", png_bytes, "image/png"))],
+    )
+    assert r_png.status_code == 200, r_png.text
+    d_png = r_png.json()
+    assert d_png["count"] == 1
+    img0 = d_png["images"][0]
+    assert img0["image_id"].startswith("img_")
+    assert img0["width"] == 1800 and img0["height"] == 1200
+    assert img0["thumbnail_data_url"].startswith("data:image/png;base64,")
+
+    # 2. 多页矢量 PDF 上传（6 页应被上限截断为剩余可用张数，且成功提取原生矢量文本）
+    pdf_doc = pymupdf.open()
+    for idx in range(6):
+        page = pdf_doc.new_page(width=400, height=300)
+        page.insert_text((40, 60), f"View {idx + 1}: 85x43x15.5 4xD3.4")
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    r_pdf = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("holder_views.pdf", pdf_bytes, "application/pdf"))],
+        data={"existing_count": "1"},
+    )
+    assert r_pdf.status_code == 200, r_pdf.text
+    d_pdf = r_pdf.json()
+    assert d_pdf["count"] == 3  # 已有 1 张，PDF 最多再取 3 页凑齐 4 张
+    assert d_pdf["images"][0]["source_type"] == "pdf_page"
+    assert d_pdf["images"][0]["vector_text_len"] > 10
+
+    # 3. 超出 4 张上限与非法格式拦截
+    r_full = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("extra.png", png_bytes, "image/png"))],
+        data={"existing_count": "4"},
+    )
+    assert r_full.status_code == 400
+
+    r_bad = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("notes.txt", b"not an image", "text/plain"))],
+    )
+    assert r_bad.status_code == 400
+
+    r_corrupt = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("broken.png", b"corrupt-bytes", "image/png"))],
+    )
+    assert r_corrupt.status_code == 400
+
+
+def test_verify_metrics_against_spec_deterministic_checks() -> None:
+    """回归验证：OCCT 实测指标与图纸结构化规格的确定性核验（区分高置信度标注与低置信度估算）。"""
+    from machining_unified.text_to_cad.drawing_vision import verify_metrics_against_spec
+
+    spec = {
+        "unit": "mm",
+        "datum": {"origin": "bottom_center", "up_axis": "Z"},
+        "bounding_box": {"length": 85.0, "width": 43.0, "height": 15.5, "source": "drawing_annotation"},
+        "holes": [
+            {
+                "type": "counterbore",
+                "diameter": 3.4,
+                "counterbore_diameter": 6.0,
+                "count": 4,
+                "source": "drawing_annotation",
+            },
+            {
+                "type": "blind",
+                "diameter": 2.5,
+                "count": 4,
+                "source": "visual_estimation",
+                "requires_confirmation": True,
+            },
+        ],
+    }
+
+    ok_metrics = {
+        "bbox_mm": {"x": 85.0, "y": 43.0, "z": 15.5},
+        "geometry_audit": {
+            "hole_summary": [
+                {"diameter_mm": 3.4, "count": 4},
+                {"diameter_mm": 6.0, "count": 4},
+            ]
+        },
+    }
+    assert verify_metrics_against_spec(ok_metrics, spec) == []
+
+    bad_metrics = {
+        "bbox_mm": {"x": 85.0, "y": 43.0, "z": 22.0},
+        "geometry_audit": {
+            "hole_summary": [
+                {"diameter_mm": 3.4, "count": 2},
+                {"diameter_mm": 6.0, "count": 0},
+            ]
+        },
+    }
+    issues = verify_metrics_against_spec(bad_metrics, spec)
+    assert any("外包尺寸" in x or "总高度" in x for x in issues), issues
+    assert any("Ø3.4mm" in x for x in issues), issues
+    assert any("Ø6mm" in x for x in issues), issues
+    # 低置信度 visual_estimation 不应误触发硬拦截
+    assert not any("Ø2.5mm" in x for x in issues), issues
+
+
+def test_multimodal_generate_pure_image_reuse_repair_dual_critic_and_revert() -> None:
+    """回归验证：纯图生成、预提取规格复用不重复识图、自动修复保留图纸规格、全量4图双图验收、失败保护与版本回退。"""
+    import io
+    from PIL import Image
+
+    client = TestClient(app)
+
+    # 上传 4 张测试参考图
+    img_ids: list[str] = []
+    for idx in range(4):
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 240), color=(240 - idx * 20, 240, 255)).save(buf, format="PNG")
+        up = client.post(
+            "/api/text-to-cad/upload-drawings",
+            files=[("files", (f"view_{idx + 1}.png", buf.getvalue(), "image/png"))],
+            data={"existing_count": str(len(img_ids))},
+        )
+        assert up.status_code == 200, up.text
+        img_ids.append(up.json()["images"][0]["image_id"])
+    assert len(img_ids) == 4
+
+    wrong_size_code = "from build123d import *\ndef build(params):\n    return Box(40, 20, 10)\n"
+    right_size_code = "from build123d import *\ndef build(params):\n    return Box(85, 43, 15.5)\n"
+    v2_code = "from build123d import *\ndef build(params):\n    return Box(85, 43, 20.0)\n"
+
+    mock_extracted = {
+        "spec_prompt": "【零件类型】U型精密支架\n【总体尺寸与基准】85×43×15.5mm，底面Z=0",
+        "extracted_dims": {
+            "unit": "mm",
+            "datum": {"origin": "bottom_center", "up_axis": "Z"},
+            "bounding_box": {"length": 85.0, "width": 43.0, "height": 15.5, "source": "drawing_annotation"},
+        },
+        "warnings": ["内侧倒角未标注，按 R1 估算"],
+        "model": "gemini-3.5-flash-lite",
+        "spec_fingerprint": "fp123",
+    }
+
+    captured_repair_kwargs: list[dict] = []
+    captured_critic_kwargs: list[dict] = []
+
+    def _fake_repair(**kwargs):
+        captured_repair_kwargs.append(kwargs)
+        return ("已按图纸修正外包尺寸至 85×43×15.5", right_size_code)
+
+    def _fake_critic(png_path, user_prompt, metrics, **kwargs):
+        captured_critic_kwargs.append({"prompt": user_prompt, **kwargs})
+        return {
+            "enabled": True,
+            "approved": True,
+            "score": 96,
+            "summary": "双图对照通过",
+            "issues": [],
+            "model": "mock-vlm",
+            "reference_count": len(kwargs.get("reference_image_paths") or []),
+        }
+
+    # 1. 纯图生成（prompt=""）：触发识图 -> 首次尺寸错误触发确定性纠错 -> 修复保留融合规格与 extracted_dims -> 双图验收接收全部 4 张参考图
+    with (
+        patch("machining_unified.text_to_cad.service.extract_spec_from_drawings", return_value=mock_extracted) as m_extract,
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": True, "model": "mock-vlm"}),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版支架", wrong_size_code, "deepseek-chat", [], {"prompt": 50, "completion": 40}),
+        ),
+        patch("machining_unified.text_to_cad.service.repair_cad_code", side_effect=_fake_repair),
+        patch("machining_unified.text_to_cad.service.critique_four_view_png", side_effect=_fake_critic),
+    ):
+        resp = client.post(
+            "/api/text-to-cad/generate",
+            json={"prompt": "", "reference_image_ids": img_ids},
+        )
+        assert resp.status_code == 200, resp.text
+        d = resp.json()
+        sid = d["session_id"]
+        assert m_extract.call_count == 1
+        assert d["error"] is None
+        assert d["attempts"] == 2
+        assert abs(d["metrics"]["bbox_mm"]["x"] - 85.0) < 0.2
+        assert len(d["reference_images"]) == 4
+        # 自动修复必须继承融合后的 effective_prompt 与 extracted_dims
+        assert len(captured_repair_kwargs) == 1
+        assert "85×43×15.5mm" in captured_repair_kwargs[0]["original_prompt"]
+        assert captured_repair_kwargs[0]["extracted_dims"]["bounding_box"]["length"] == 85.0
+        # 双图验收必须收到全部 4 张参考图而非截断为 2 张
+        assert len(captured_critic_kwargs) == 1
+        assert len(captured_critic_kwargs[0]["reference_image_paths"]) == 4
+
+    try:
+        # 2. 已预提取 extracted_dims + 人工编辑文字：不得重复调用 extract_spec_from_drawings
+        with (
+            patch("machining_unified.text_to_cad.service.extract_spec_from_drawings") as m_extract_2,
+            patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("改高至20mm", v2_code, "deepseek-chat", [], {"prompt": 40, "completion": 30}),
+            ),
+        ):
+            r2 = client.post(
+                "/api/text-to-cad/generate",
+                json={
+                    "session_id": sid,
+                    "prompt": "把总高改为 20mm",
+                    "reference_image_ids": img_ids[:2],
+                    "extracted_dims": {
+                        "unit": "mm",
+                        "bounding_box": {"length": 85.0, "width": 43.0, "height": 20.0, "source": "user_override"},
+                    },
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            assert m_extract_2.call_count == 0
+            d2 = r2.json()
+            assert d2["error"] is None
+            assert len(d2["reference_images"]) == 2
+            assert d2["extracted_dims"]["bounding_box"]["height"] == 20.0
+
+        # 3. 回退到 v1：应同步恢复 v1 的 4 张参考图与 15.5mm extracted_dims
+        rv = client.post(f"/api/text-to-cad/sessions/{sid}/revert/1")
+        assert rv.status_code == 200, rv.text
+        dv = rv.json()
+        assert len(dv["reference_images"]) == 4
+        assert dv["extracted_dims"]["bounding_box"]["height"] == 15.5
+
+        # 4. 纯文字请求（无图）绝不调用识图模型
+        with (
+            patch("machining_unified.text_to_cad.service.extract_spec_from_drawings") as m_extract_txt,
+            patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("纯文字方块", right_size_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+            ),
+        ):
+            rt = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个 85x43x15.5 的实心块"})
+            assert rt.status_code == 200, rt.text
+            assert m_extract_txt.call_count == 0
+            client.delete(f"/api/text-to-cad/sessions/{rt.json()['session_id']}")
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_drawing_vlm_fallback_on_first_model_error() -> None:
+    """回归验证：多模态识图主模型 503/超时失败时，自动回退到候选链中的下一个视觉模型。"""
+    import io
+    from PIL import Image
+    from machining_unified.text_to_cad.drawing_vision import extract_spec_from_drawings
+
+    with tempfile.TemporaryDirectory() as tmp:
+        img_path = Path(tmp) / "t.png"
+        Image.new("RGB", (200, 200), color=(255, 255, 255)).save(img_path, format="PNG")
+        records = [{"image_id": "img_testfallback1", "filename": "t.png", "path": img_path, "vector_text": ""}]
+
+        fake_chain = [
+            {"model": "vlm-primary", "api_key": "k1", "base_url": "https://example.com/v1", "timeout": 10.0},
+            {"model": "vlm-backup", "api_key": "k2", "base_url": "https://example.com/v1", "timeout": 10.0},
+        ]
+        calls: list[str] = []
+
+        class _FakeMsg:
+            content = '{"spec_prompt": "【零件类型】支架", "extracted_dims": {"unit": "mm"}, "warnings": []}'
+
+        class _FakeChoice:
+            message = _FakeMsg()
+
+        class _FakeResp:
+            choices = [_FakeChoice()]
+
+        class _FakeCompletions:
+            def create(self, **kwargs):
+                calls.append(kwargs["model"])
+                if kwargs["model"] == "vlm-primary":
+                    raise RuntimeError("503 UNAVAILABLE")
+                return _FakeResp()
+
+        class _FakeChat:
+            completions = _FakeCompletions()
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                self.chat = _FakeChat()
+
+        with (
+            patch("machining_unified.text_to_cad.drawing_vision.get_drawing_vlm_chain", return_value=fake_chain),
+            patch("machining_unified.text_to_cad.drawing_vision.OpenAI", _FakeClient),
+        ):
+            out = extract_spec_from_drawings(records, user_text="支架")
+            assert calls == ["vlm-primary", "vlm-backup"]
+            assert out["model"] == "vlm-backup"
+            assert "支架" in out["spec_prompt"]

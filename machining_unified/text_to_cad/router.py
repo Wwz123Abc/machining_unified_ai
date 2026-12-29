@@ -9,12 +9,17 @@ import threading
 from typing import Any, Iterator
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from machining_unified.text_to_cad import concept_3d
 from machining_unified.text_to_cad import service as t2c_service
+from machining_unified.text_to_cad.drawing_vision import (
+    extract_spec_from_drawings,
+    load_uploaded_drawings,
+    normalize_uploaded_drawings,
+)
 from machining_unified.text_to_cad.sandbox import SandboxBusyError
 from machining_unified.text_to_cad.telemetry import GENERATE_RATE_LIMITER
 from machining_unified.text_to_cad.templates import list_templates
@@ -25,12 +30,27 @@ router = APIRouter(prefix="/api/text-to-cad", tags=["text-to-cad"])
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, max_length=4000, description="零件的自然语言描述或修改指令")
+    prompt: str = Field(default="", max_length=12000, description="零件的自然语言描述或修改指令（附图时可留空）")
     session_id: str | None = Field(default=None, description="已有会话 ID；留空则新建会话")
     model_id: str | None = Field(
         default=None,
-        description="可选模型 ID（如 deepseek-chat / deepseek-reasoner / gemini-2.5-pro）",
+        description="可选模型 ID（如 deepseek-chat / deepseek-flash / deepseek-v4-pro / gemini-4-hydrogen）",
     )
+    reference_image_ids: list[str] | None = Field(
+        default=None,
+        max_length=4,
+        description="可选：已通过 /upload-drawings 上传的参考工程图 ID 列表（最多 4 张）",
+    )
+    extracted_dims: dict[str, Any] | None = Field(
+        default=None,
+        description="可选：已由 /extract-drawing-spec 提取并经用户确认的结构化几何规格（传入可跳过重复识图）",
+    )
+
+
+class ExtractDrawingSpecRequest(BaseModel):
+    image_ids: list[str] = Field(..., min_length=1, max_length=4, description="已上传的参考工程图 ID 列表")
+    user_text: str = Field(default="", max_length=4000, description="可选：用户补充或覆盖图纸尺寸的文字说明")
+    session_id: str | None = Field(default=None, description="可选：当前会话 ID")
 
 
 class RebuildRequest(BaseModel):
@@ -118,6 +138,57 @@ def refine_prompt_endpoint(req: GenerateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"提示词润色失败：{exc}") from exc
 
 
+@router.post("/upload-drawings")
+async def upload_drawings_endpoint(
+    files: list[UploadFile] = File(...),
+    existing_count: int = Form(default=0),
+) -> dict[str, Any]:
+    """上传 2D 工程图 / 三视图 / 剖视图（支持 PNG/JPG/WebP/PDF，合计最多 4 张）。"""
+    payloads: list[tuple[str, bytes]] = []
+    for f in files:
+        data = await f.read()
+        payloads.append((f.filename or "drawing.png", data))
+    try:
+        items = normalize_uploaded_drawings(payloads, existing_count=existing_count)
+        return {"images": items, "count": len(items)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("上传工程图失败")
+        raise HTTPException(status_code=500, detail=f"工程图上传处理失败：{exc}") from exc
+
+
+@router.post("/extract-drawing-spec")
+def extract_drawing_spec_endpoint(req: ExtractDrawingSpecRequest) -> dict[str, Any]:
+    """调用多模态视觉模型精读已上传工程图并与文字融合，返回可编辑 5 段式提示词 + 结构化几何规格。"""
+    has_existing = False
+    current_title: str | None = None
+    if req.session_id:
+        try:
+            sess = t2c_service.get_session(req.session_id)
+            has_existing = bool(str(sess.get("code") or "").strip())
+            current_title = str(sess.get("title") or "") or None
+        except Exception:
+            has_existing = False
+    try:
+        records = load_uploaded_drawings(req.image_ids)
+        return extract_spec_from_drawings(
+            records,
+            user_text=req.user_text,
+            has_existing_model=has_existing,
+            current_title=current_title,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("工程图识图融合失败")
+        raise HTTPException(status_code=500, detail=f"工程图识图融合失败：{exc}") from exc
+
+
 @router.post("/generate")
 def generate_model(req: GenerateRequest, request: Request) -> dict[str, Any]:
     client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
@@ -135,6 +206,8 @@ def generate_model(req: GenerateRequest, request: Request) -> dict[str, Any]:
             prompt=req.prompt,
             session_id=req.session_id,
             model_id=req.model_id,
+            reference_image_ids=req.reference_image_ids,
+            extracted_dims=req.extracted_dims,
         )
     except SandboxBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -151,7 +224,7 @@ def generate_model(req: GenerateRequest, request: Request) -> dict[str, Any]:
 
 @router.post("/generate-stream")
 def generate_model_stream(req: GenerateRequest, request: Request) -> StreamingResponse:
-    """SSE 实时流式推送建模进度（国标检索 -> LLM 流式生成字数 -> 热核编译 -> 自动纠错 -> 完成）。"""
+    """SSE 实时流式推送建模进度（工程图识图 -> 国标检索 -> LLM 流式生成字数 -> 热核编译 -> 自动纠错 -> 完成）。"""
     client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
         request.client.host if request.client else "unknown"
     )
@@ -172,6 +245,8 @@ def generate_model_stream(req: GenerateRequest, request: Request) -> StreamingRe
                 session_id=req.session_id,
                 model_id=req.model_id,
                 emit=lambda ev: event_q.put(ev),
+                reference_image_ids=req.reference_image_ids,
+                extracted_dims=req.extracted_dims,
             )
             event_q.put({"stage": "done", "session": result})
         except Exception as exc:  # noqa: BLE001

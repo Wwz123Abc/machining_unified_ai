@@ -147,10 +147,32 @@ export interface EngineStatus {
   warm_worker?: boolean;
   vlm_visual_critic?: boolean;
   vlm_model?: string | null;
+  drawing_vision_ready?: boolean;
+  drawing_vlm_model?: string | null;
   llm_configured: boolean;
   llm_model: string | null;
   models?: ModelOption[];
   template_count: number;
+}
+
+export interface UploadedDrawingItem {
+  image_id: string;
+  filename: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  source_type: "image" | "pdf_page";
+  page_number?: number | null;
+  vector_text_len?: number;
+  thumbnail_data_url: string;
+}
+
+export interface ExtractDrawingSpecResponse {
+  spec_prompt: string;
+  extracted_dims: Record<string, unknown>;
+  warnings: string[];
+  model: string;
+  spec_fingerprint: string;
 }
 
 export interface SimilarPartHit {
@@ -299,16 +321,62 @@ export function triggerSessionCleanup(): Promise<{ removed: number; remaining: n
   });
 }
 
+export async function uploadDrawingFiles(
+  files: File[],
+  existingCount = 0,
+): Promise<{ images: UploadedDrawingItem[]; count: number }> {
+  const form = new FormData();
+  for (const file of files) {
+    form.append("files", file, file.name);
+  }
+  form.append("existing_count", String(existingCount));
+  return requestJson<{ images: UploadedDrawingItem[]; count: number }>("/api/text-to-cad/upload-drawings", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function extractDrawingSpec(
+  imageIds: string[],
+  userText = "",
+  sessionId?: string | null,
+): Promise<ExtractDrawingSpecResponse> {
+  return requestJson<ExtractDrawingSpecResponse>("/api/text-to-cad/extract-drawing-spec", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      image_ids: imageIds,
+      user_text: userText,
+      session_id: sessionId || null,
+    }),
+  });
+}
+
 export async function generateCadModelStream(
   prompt: string,
   sessionId: string | null | undefined,
   modelId: string | null | undefined,
   onEvent: (ev: { stage: string; message?: string; chars?: number; session?: CadSessionState; error?: string }) => void,
+  options?: {
+    referenceImageIds?: string[];
+    extractedDims?: Record<string, unknown> | null;
+  },
 ): Promise<CadSessionState> {
+  const payload: Record<string, unknown> = {
+    prompt,
+    session_id: sessionId || null,
+    model_id: modelId || null,
+  };
+  if (options?.referenceImageIds && options.referenceImageIds.length > 0) {
+    payload.reference_image_ids = options.referenceImageIds;
+  }
+  if (options?.extractedDims) {
+    payload.extracted_dims = options.extractedDims;
+  }
   const resp = await fetch("/api/text-to-cad/generate-stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt, session_id: sessionId || null, model_id: modelId || null }),
+    body: JSON.stringify(payload),
   });
   if (!resp.ok || !resp.body) {
     let detail = `请求失败（HTTP ${resp.status}）`;

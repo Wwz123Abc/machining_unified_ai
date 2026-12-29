@@ -29,6 +29,13 @@ from typing import Any
 from machining_unified.config.paths import CAD_SAMPLES_DIR, PROJECT_ROOT, TEXT_TO_CAD_DIR
 from machining_unified.services.model_search import search_by_step
 from machining_unified.text_to_cad.dfm import evaluate_dfm, is_assembly_intent
+from machining_unified.text_to_cad.drawing_vision import (
+    cleanup_expired_uploads,
+    extract_spec_from_drawings,
+    get_drawing_vlm_chain,
+    load_uploaded_drawings,
+    verify_metrics_against_spec,
+)
 from machining_unified.text_to_cad.generator import (
     generate_cad_code,
     list_available_models,
@@ -105,6 +112,61 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _persist_session_references(
+    session_id: str,
+    image_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """将本次上传的参考工程图隔离持久化到当前会话 references/ 目录，避免临时上传过期或跨会话污染。"""
+    refs_dir = _session_dir(session_id) / "references"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    persisted: list[dict[str, Any]] = []
+    for rec in image_records:
+        src = Path(rec["path"])
+        if not src.is_file():
+            continue
+        iid = str(rec.get("image_id") or uuid.uuid4().hex[:12])
+        rel_name = f"{iid}.png"
+        dst = refs_dir / rel_name
+        if not dst.is_file():
+            shutil.copy2(src, dst)
+        persisted.append(
+            {
+                "image_id": iid,
+                "filename": str(rec.get("filename") or rel_name),
+                "stored_name": rel_name,
+                "width": rec.get("width"),
+                "height": rec.get("height"),
+                "source_type": rec.get("source_type") or "image",
+                "page_number": rec.get("page_number"),
+            }
+        )
+    return persisted
+
+
+def _resolve_session_reference_paths(session_id: str, ref_items: Any) -> list[Path]:
+    """安全解析会话已持久化的参考工程图磁盘路径列表。"""
+    if not isinstance(ref_items, list) or not ref_items:
+        return []
+    refs_dir = (_session_dir(session_id) / "references").resolve()
+    if not refs_dir.is_dir():
+        return []
+    paths: list[Path] = []
+    for item in ref_items:
+        if not isinstance(item, dict):
+            continue
+        stored = str(item.get("stored_name") or "").strip()
+        if not stored:
+            continue
+        candidate = (refs_dir / stored).resolve()
+        try:
+            candidate.relative_to(refs_dir)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            paths.append(candidate)
+    return paths
+
+
 def _record_version(session: dict[str, Any], note: str) -> None:
     """记录一次成功编译的版本快照，支持后续一键回退（Pillar 5）。"""
     versions: list[dict[str, Any]] = list(session.get("versions") or [])
@@ -119,6 +181,11 @@ def _record_version(session: dict[str, Any], note: str) -> None:
             "bbox_mm": dict((session.get("metrics") or {}).get("bbox_mm") or {}),
             "model_id": session.get("model_id"),
             "dfm_score": (session.get("dfm") or {}).get("score"),
+            "effective_prompt": session.get("effective_prompt"),
+            "extracted_dims": json.loads(json.dumps(session.get("extracted_dims")))
+            if isinstance(session.get("extracted_dims"), dict)
+            else None,
+            "reference_images": [dict(r) for r in (session.get("reference_images") or []) if isinstance(r, dict)],
         }
     )
     session["versions"] = versions[-_MAX_VERSIONS:]
@@ -192,12 +259,15 @@ def get_engine_status() -> dict[str, Any]:
     default_cfg = resolve_model_config(None)
     models = list_available_models()
     vlm = get_vlm_status()
+    drawing_chain = get_drawing_vlm_chain()
     return {
         "build123d_ready": build123d_version is not None,
         "build123d_version": build123d_version,
         "warm_worker": True,
         "vlm_visual_critic": vlm["configured"],
         "vlm_model": vlm["model"],
+        "drawing_vision_ready": bool(drawing_chain),
+        "drawing_vlm_model": drawing_chain[0]["model"] if drawing_chain else None,
         "industrial_pipeline": {
             "unify_same_domain": True,
             "xcaf_step_unit": "MM",
@@ -520,8 +590,10 @@ def _run_generate_repair_loop(
     vlm_model_name: str,
     assembly_expected: bool,
     notify: Any,
+    extracted_dims: dict[str, Any] | None = None,
+    reference_image_paths: list[Path] | None = None,
 ) -> tuple[str, SandboxResult, int, list[str], dict[str, Any] | None, str | None]:
-    """统一「执行 -> 几何与视觉验收 -> 自动纠错」闭环：保证末轮结果必过验收，且修复异常不会消除已确认缺陷。"""
+    """统一「执行 -> 确定性图纸尺寸校验 -> 几何与双图视觉验收 -> 自动纠错」闭环：保证末轮结果必过验收，且修复保留完整融合规格。"""
     code = initial_code
     attempts = 1
     run: SandboxResult = execute_cad_script(
@@ -540,9 +612,16 @@ def _run_generate_repair_loop(
         # 装配体穿模属于可自愈软门禁：有修复额度时带上精确重叠坐标让 AI 自动修复；
         # 若修复额度已用尽且所有 B-Rep 实体合法有效，则放行交付模型并在 DFM 面板醒目标红告警，绝不让用户空手报错
         clash_defect = _format_interference_defect(run) if (hard_defect is None and assembly_expected) else None
-        defect = hard_defect or (clash_defect if attempts <= MAX_REPAIR_ATTEMPTS else None)
+        spec_issues = (
+            verify_metrics_against_spec(run.metrics, extracted_dims)
+            if (run.ok and hard_defect is None and extracted_dims and attempts <= MAX_REPAIR_ATTEMPTS)
+            else []
+        )
+        spec_defect = f"图纸结构化尺寸核验未通过：{'；'.join(spec_issues)}" if spec_issues else None
+        defect = hard_defect or (clash_defect if attempts <= MAX_REPAIR_ATTEMPTS else None) or spec_defect
         if run.ok and defect is None and vlm_enabled:
-            notify("vlm", f"编译通过，正在调用视觉大模型（{vlm_model_name}）进行四视图看图验收...")
+            ref_hint = f"（双图对照 {len(reference_image_paths)} 张参考工程图）" if reference_image_paths else ""
+            notify("vlm", f"编译通过，正在调用视觉大模型（{vlm_model_name}）进行四视图看图验收{ref_hint}...")
             png_path = sdir / "inspection_4view.png"
             if not png_path.is_file():
                 try:
@@ -556,7 +635,13 @@ def _run_generate_repair_loop(
                     logger.warning("按需渲染四视图审图 PNG 失败", exc_info=True)
             if png_path.is_file():
                 _tag_inspection_png(sdir, run.build_key)
-            visual_audit = critique_four_view_png(png_path, clean_prompt, run.metrics)
+            visual_audit = critique_four_view_png(
+                png_path,
+                clean_prompt,
+                run.metrics,
+                reference_image_paths=reference_image_paths,
+                extracted_dims=extracted_dims,
+            )
             if visual_audit.get("enabled") and visual_audit.get("approved") is False:
                 issues_list = [str(x).strip() for x in (visual_audit.get("issues") or []) if str(x).strip()]
                 reason = (
@@ -587,6 +672,7 @@ def _run_generate_repair_loop(
                 error=err_reason,
                 tb=tb_text,
                 model_id=used_model_id,
+                extracted_dims=extracted_dims,
             )
             code = fixed_code
             repair_notes.append(fix_summary)
@@ -606,27 +692,35 @@ def _run_generate_repair_loop(
 
 
 def generate_or_refine(
-    prompt: str,
+    prompt: str = "",
     session_id: str | None = None,
     model_id: str | None = None,
     emit: Any = None,
+    reference_image_ids: list[str] | None = None,
+    extracted_dims: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """自然语言生成新模型，或在已有会话基础上多轮迭代修改（支持 SSE 进度回调、国标 RAG 与三层自愈）。"""
+    """自然语言 / 2D 工程图多模态生成新模型，或在已有会话基础上多轮迭代修改（支持 SSE 进度回调、国标 RAG 与三层自愈）。"""
     def _notify(stage: str, message: str, **extra: Any) -> None:
         if callable(emit):
             emit({"stage": stage, "message": message, **extra})
 
-    clean_prompt = prompt.strip()
-    if not clean_prompt:
-        raise ValueError("请输入零件建模描述")
+    clean_prompt = (prompt or "").strip()
+    ref_ids = [str(x).strip() for x in (reference_image_ids or []) if str(x).strip()]
+    if not clean_prompt and not ref_ids:
+        raise ValueError("请输入零件建模描述或上传 2D 工程图")
+
+    uploaded_records = load_uploaded_drawings(ref_ids) if ref_ids else []
 
     if session_id:
         session = _load_session(session_id)
     else:
         session_id = uuid.uuid4().hex[:12]
+        default_title = clean_prompt[:28] if clean_prompt else (
+            f"工程图：{Path(uploaded_records[0].get('filename', '零件')).stem[:20]}" if uploaded_records else "新建零件"
+        )
         session = {
             "session_id": session_id,
-            "title": clean_prompt[:28],
+            "title": default_title,
             "code": "",
             "params_schema": [],
             "resolved_params": {},
@@ -639,11 +733,52 @@ def generate_or_refine(
             "error": None,
             "versions": [],
             "history": [],
+            "reference_images": [],
+            "extracted_dims": None,
+            "effective_prompt": None,
             "created_at": time.time(),
             "updated_at": time.time(),
         }
 
     sdir = _session_dir(session_id)
+    effective_prompt = clean_prompt
+    active_extracted_dims: dict[str, Any] | None = (
+        dict(extracted_dims) if isinstance(extracted_dims, dict) and extracted_dims else None
+    )
+    drawing_warnings: list[str] = []
+    drawing_vlm_used: str | None = None
+
+    if uploaded_records:
+        if active_extracted_dims and clean_prompt:
+            # 用户已通过「✨ 识图融合」预提取并可能手工编辑了规格，直接复用不重复调用 VLM
+            effective_prompt = clean_prompt
+        else:
+            _notify("drawing", f"正在用多模态视觉模型精读 {len(uploaded_records)} 张工程图并提取尺寸规格...")
+            try:
+                spec_res = extract_spec_from_drawings(
+                    uploaded_records,
+                    user_text=clean_prompt,
+                    has_existing_model=bool(str(session.get("code") or "").strip()),
+                    current_title=str(session.get("title") or "") or None,
+                )
+                effective_prompt = str(spec_res.get("spec_prompt") or clean_prompt).strip()
+                active_extracted_dims = spec_res.get("extracted_dims") or None
+                drawing_warnings = list(spec_res.get("warnings") or [])
+                drawing_vlm_used = str(spec_res.get("model") or "") or None
+            except Exception as exc:  # noqa: BLE001
+                if clean_prompt:
+                    logger.warning("工程图自动识图失败，回退至纯文字提示词：%s", exc)
+                    drawing_warnings.append(f"工程图识图暂不可用，已按文字描述继续建模：{exc}")
+                    effective_prompt = clean_prompt
+                    active_extracted_dims = session.get("extracted_dims") if isinstance(session.get("extracted_dims"), dict) else None
+                else:
+                    raise RuntimeError(f"工程图识别失败且未提供文字描述：{exc}") from exc
+        active_ref_paths = [Path(r["path"]) for r in uploaded_records if Path(r["path"]).is_file()]
+    else:
+        if active_extracted_dims is None and isinstance(session.get("extracted_dims"), dict):
+            active_extracted_dims = session.get("extracted_dims")
+        active_ref_paths = _resolve_session_reference_paths(session_id, session.get("reference_images"))
+
     _notify("kb", "正在检索国标工程知识库与高阶特征库...")
     llm_started = time.perf_counter()
 
@@ -654,12 +789,14 @@ def generate_or_refine(
             _notify("llm", f"正在生成参数化 build123d 代码（已输出 {code_chars} 字）...", chars=code_chars)
 
     gen_kwargs: dict[str, Any] = {
-        "prompt": clean_prompt,
+        "prompt": effective_prompt,
         "history": session.get("history") or [],
         "current_code": session.get("code") or None,
         "current_params": session.get("resolved_params") or None,
         "model_id": model_id,
     }
+    if active_extracted_dims:
+        gen_kwargs["extracted_dims"] = active_extracted_dims
     if callable(emit):
         gen_kwargs["on_progress"] = _on_llm_progress
     summary, code, used_model_id, kb_tags, token_usage = generate_cad_code(**gen_kwargs)
@@ -669,14 +806,14 @@ def generate_or_refine(
     vlm_cfg = get_vlm_status()
     vlm_enabled = bool(vlm_cfg.get("configured"))
     vlm_model_name = str(vlm_cfg.get("model") or "VLM")
-    part_title = str(session.get("title") or clean_prompt[:28])
-    assembly_expected = is_assembly_intent(clean_prompt) or is_assembly_intent(session.get("title"))
+    part_title = str(session.get("title") or effective_prompt[:28])
+    assembly_expected = is_assembly_intent(effective_prompt) or is_assembly_intent(session.get("title"))
     with tempfile.TemporaryDirectory(prefix="t2c_gen_stage_") as stage_tmp:
         staging_dir = Path(stage_tmp)
         code, run, attempts, repair_notes, visual_audit, final_defect = _run_generate_repair_loop(
             session_id=session_id,
             part_title=part_title,
-            clean_prompt=clean_prompt,
+            clean_prompt=effective_prompt,
             used_model_id=used_model_id,
             initial_code=code,
             sdir=staging_dir,
@@ -684,20 +821,31 @@ def generate_or_refine(
             vlm_model_name=vlm_model_name,
             assembly_expected=assembly_expected,
             notify=_notify,
+            extracted_dims=active_extracted_dims,
+            reference_image_paths=active_ref_paths or None,
         )
 
         now = time.time()
         history: list[dict[str, Any]] = list(session.get("history") or [])
-        history.append({"role": "user", "content": clean_prompt, "timestamp": now})
+        user_history_text = clean_prompt or f"【附 {len(uploaded_records)} 张工程图直接建模】"
+        if uploaded_records and clean_prompt:
+            user_history_text = f"{clean_prompt}\n（附 {len(uploaded_records)} 张参考工程图）"
+        history.append({"role": "user", "content": user_history_text, "timestamp": now})
 
         if run.ok and final_defect is None:
-            dfm = evaluate_dfm(run.metrics, prompt=f"{session.get('title', '')} {clean_prompt}")
+            dfm = evaluate_dfm(run.metrics, prompt=f"{session.get('title', '')} {effective_prompt}")
             assistant_msg = summary
+            if drawing_vlm_used:
+                assistant_msg += f"\n（已由 {drawing_vlm_used} 识图融合 {len(uploaded_records)} 张参考工程图）"
+            if drawing_warnings:
+                assistant_msg += f"\n⚠️ 识图提醒：{'；'.join(drawing_warnings[:3])}"
             if kb_tags:
                 assistant_msg += f"\n（已参考国标/模板知识：{'、'.join(kb_tags)}）"
             bound_audit = _bind_visual_audit_key(visual_audit, run.build_key)
             if bound_audit and bound_audit.get("enabled") and bound_audit.get("score") is not None:
-                assistant_msg += f"\n（四视图视觉验收：{bound_audit['score']} 分 · {bound_audit.get('summary', '')}）"
+                ref_cnt = int(bound_audit.get("reference_count") or 0)
+                audit_tag = f"双图对照验收({ref_cnt}张原图)" if ref_cnt > 0 else "四视图视觉验收"
+                assistant_msg += f"\n（{audit_tag}：{bound_audit['score']} 分 · {bound_audit.get('summary', '')}）"
             if attempts > 1:
                 assistant_msg += f"\n（经过 {attempts - 1} 次自动几何纠错后已通过编译与体检）"
             rem_clashes = [
@@ -729,6 +877,11 @@ def generate_or_refine(
                     preview_only=False,
                     cache_hit=run.cache_hit,
                 )
+                persisted_refs = (
+                    _persist_session_references(session_id, uploaded_records)
+                    if uploaded_records
+                    else list(latest.get("reference_images") or [])
+                )
                 latest.update(
                     {
                         "code": code,
@@ -751,9 +904,13 @@ def generate_or_refine(
                         "attempts": attempts,
                         "error": None,
                         "history": history,
+                        "effective_prompt": effective_prompt,
+                        "extracted_dims": active_extracted_dims,
+                        "reference_images": persisted_refs,
                     }
                 )
-                _record_version(latest, f"对话：{clean_prompt[:32]}")
+                note_prefix = "图纸建模：" if uploaded_records else "对话："
+                _record_version(latest, f"{note_prefix}{(clean_prompt or part_title)[:32]}")
                 _save_session(session_id, latest)
                 _write_build_manifest(session_id, latest, build_key=run.build_key, cache_hit=run.cache_hit)
                 session = latest
@@ -957,6 +1114,12 @@ def revert_session_version(session_id: str, version: int) -> dict[str, Any]:
                     "current_version": int(version),
                 }
             )
+            if "effective_prompt" in target:
+                latest["effective_prompt"] = target.get("effective_prompt")
+            if "extracted_dims" in target:
+                latest["extracted_dims"] = target.get("extracted_dims")
+            if "reference_images" in target:
+                latest["reference_images"] = list(target.get("reference_images") or [])
             _save_session(session_id, latest)
             _write_build_manifest(session_id, latest, build_key=run.build_key, cache_hit=run.cache_hit)
             session = latest
@@ -1151,7 +1314,8 @@ def cleanup_expired_sessions(max_age_days: int = 30, max_sessions: int = 200) ->
         if mtime < cutoff or idx >= max_sessions:
             shutil.rmtree(folder, ignore_errors=True)
             removed += 1
-    return {"removed": removed, "remaining": len(entries) - removed}
+    uploads_removed = cleanup_expired_uploads(max_age_hours=24)
+    return {"removed": removed, "remaining": len(entries) - removed, "uploads_removed": uploads_removed}
 
 
 def get_enterprise_metrics(window_days: int = 30) -> dict[str, Any]:
@@ -1281,9 +1445,22 @@ def run_visual_audit_for_session(session_id: str, prompt_override: str | None = 
         (str(h.get("content") or "") for h in reversed(history) if h.get("role") == "user"),
         "",
     )
-    target_prompt = (prompt_override or last_user_prompt or str(session.get("title") or "机械零件")).strip()
+    target_prompt = (
+        prompt_override
+        or str(session.get("effective_prompt") or "")
+        or last_user_prompt
+        or str(session.get("title") or "机械零件")
+    ).strip()
+    ref_paths = _resolve_session_reference_paths(session_id, session.get("reference_images"))
+    session_dims = session.get("extracted_dims") if isinstance(session.get("extracted_dims"), dict) else None
     # 锁外执行耗时的 VLM 网络请求，不阻塞并发滑块调参
-    visual_audit = critique_four_view_png(png_path, target_prompt, snapshot_metrics)
+    visual_audit = critique_four_view_png(
+        png_path,
+        target_prompt,
+        snapshot_metrics,
+        reference_image_paths=ref_paths or None,
+        extracted_dims=session_dims,
+    )
 
     # 写回前在会话锁内重读最新状态：若期间已重建为新模型，绝不用旧会话覆盖新模型
     with _get_session_lock(session_id):

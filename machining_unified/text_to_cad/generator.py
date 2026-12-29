@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from machining_unified.config.paths import PROJECT_ROOT
+from machining_unified.text_to_cad.drawing_vision import format_extracted_dims_for_prompt
 from machining_unified.text_to_cad.standards_kb import retrieve_engineering_context
 
 logger = logging.getLogger(__name__)
@@ -404,6 +405,7 @@ def generate_cad_code(
     current_params: dict[str, Any] | None = None,
     model_id: str | None = None,
     on_progress: Any = None,
+    extracted_dims: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, list[str], dict[str, int]]:
     """根据用户自然语言与上下文生成/修改参数化 build123d 代码，返回 (说明, 代码, 实际模型 ID, 国标标签, token统计)。"""
     cfg = resolve_model_config(model_id)
@@ -421,6 +423,9 @@ def generate_cad_code(
             messages.append({"role": role, "content": content})
 
     user_content = prompt.strip()
+    dims_block = format_extracted_dims_for_prompt(extracted_dims)
+    if dims_block:
+        user_content = f"{user_content}\n\n{dims_block}"
     if current_code and current_code.strip():
         param_note = f"\n当前参数值：{current_params}" if current_params else ""
         user_content = (
@@ -442,12 +447,17 @@ def repair_cad_code(
     error: str,
     tb: str,
     model_id: str | None = None,
+    extracted_dims: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """将沙箱执行错误反馈给 LLM，请求自愈修复代码。"""
+    """将沙箱执行错误反馈给 LLM，请求自愈修复代码（保留图纸结构化尺寸硬约束）。"""
     cfg = resolve_model_config(model_id)
+    dims_block = format_extracted_dims_for_prompt(extracted_dims)
+    req_content = f"用户需求：{original_prompt}"
+    if dims_block:
+        req_content = f"{req_content}\n\n{dims_block}"
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": f"用户需求：{original_prompt}"},
+        {"role": "user", "content": req_content},
         {"role": "assistant", "content": f"```python\n{failed_code}\n```"},
         {"role": "user", "content": _FIX_PROMPT_TEMPLATE.format(error=error, traceback=tb[-2000:])},
     ]

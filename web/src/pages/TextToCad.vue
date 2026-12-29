@@ -7,6 +7,7 @@ import {
   createFromTemplate,
   deleteConceptJobById,
   deleteSessionById,
+  extractDrawingSpec,
   fetchConceptJob,
   fetchConceptJobs,
   fetchConceptProviders,
@@ -27,6 +28,7 @@ import {
   searchSimilarParts,
   submitConceptGenerate,
   triggerSessionCleanup,
+  uploadDrawingFiles,
   type CadSessionState,
   type CadTemplateItem,
   type ConceptJobState,
@@ -36,6 +38,7 @@ import {
   type PickedSurfaceInfo,
   type SessionSummary,
   type SimilarPartHit,
+  type UploadedDrawingItem,
 } from "@/api/textToCad";
 
 const MATERIALS = [
@@ -57,12 +60,21 @@ const promptInput = ref("");
 const lastRawPrompt = ref("");
 const refiningPrompt = ref(false);
 const lastErrorDetail = ref("");
+const uploadedDrawings = ref<UploadedDrawingItem[]>([]);
+const uploadingDrawings = ref(false);
+const drawingDragOver = ref(false);
+const drawingFileInputRef = ref<HTMLInputElement | null>(null);
+const cachedExtractedDims = ref<Record<string, unknown> | null>(null);
+const cachedDimsImageKey = ref("");
+const drawingWarnings = ref<string[]>([]);
+const previewDrawingOpen = ref(false);
+const previewDrawingItem = ref<UploadedDrawingItem | null>(null);
 const codeDraft = ref("");
 const paramValues = ref<Record<string, number | boolean>>({});
 const activeRightTab = ref<"params" | "dfm" | "code" | "versions" | "similar">("params");
 
 const generating = ref(false);
-const streamStage = ref<"kb" | "llm" | "compile" | "vlm" | "repair">("kb");
+const streamStage = ref<"drawing" | "kb" | "llm" | "compile" | "vlm" | "repair">("kb");
 const streamStageText = ref("");
 const templatePopoverOpen = ref(false);
 const rebuilding = ref(false);
@@ -73,21 +85,32 @@ const inspectionImgTs = ref(Date.now());
 const inspectionModalOpen = ref(false);
 const inspectionImgFailed = ref(false);
 
-const STREAM_STEPS = [
-  { key: "kb", label: "国标检索" },
-  { key: "llm", label: "代码生成" },
-  { key: "compile", label: "内核编译" },
-  { key: "vlm", label: "视觉审图" },
-] as const;
+const activeStreamSteps = computed(() => {
+  const base = [
+    { key: "kb", label: "国标检索" },
+    { key: "llm", label: "代码生成" },
+    { key: "compile", label: "内核编译" },
+    { key: "vlm", label: "视觉审图" },
+  ];
+  if (uploadedDrawings.value.length > 0 || streamStage.value === "drawing") {
+    return [{ key: "drawing", label: "工程图识图" }, ...base];
+  }
+  return base;
+});
 
 const streamStepIndex = computed(() => {
-  if (streamStage.value === "repair") return 2;
-  const idx = STREAM_STEPS.findIndex((s) => s.key === streamStage.value);
+  const steps = activeStreamSteps.value;
+  if (streamStage.value === "repair") {
+    const idx = steps.findIndex((s) => s.key === "compile");
+    return idx >= 0 ? idx : 0;
+  }
+  const idx = steps.findIndex((s) => s.key === streamStage.value);
   return idx >= 0 ? idx : 0;
 });
 
 const streamStageBadge = computed(() => {
   const map: Record<string, string> = {
+    drawing: "VLM 工程图精读",
     kb: "国标知识检索",
     llm: "参数化建模编码",
     compile: "OCCT 热核编译",
@@ -430,23 +453,135 @@ async function onCopyLastError() {
   }
 }
 
+function onTriggerDrawingPicker() {
+  if (isBusy.value || uploadingDrawings.value) return;
+  drawingFileInputRef.value?.click();
+}
+
+async function handleDrawingFiles(fileList: File[]) {
+  if (!fileList.length || isBusy.value || uploadingDrawings.value) return;
+  const remaining = 4 - uploadedDrawings.value.length;
+  if (remaining <= 0) {
+    ElMessage.warning("单次最多上传 4 张工程图，请先移除部分参考图");
+    return;
+  }
+  uploadingDrawings.value = true;
+  lastErrorDetail.value = "";
+  try {
+    const res = await uploadDrawingFiles(fileList, uploadedDrawings.value.length);
+    if (res.images?.length) {
+      uploadedDrawings.value = [...uploadedDrawings.value, ...res.images].slice(0, 4);
+      cachedExtractedDims.value = null;
+      cachedDimsImageKey.value = "";
+      drawingWarnings.value = [];
+      ElMessage.success(`已添加 ${res.images.length} 张参考工程图（共 ${uploadedDrawings.value.length}/4 张）`);
+    }
+  } catch (err) {
+    showPersistentError("工程图上传失败", err);
+  } finally {
+    uploadingDrawings.value = false;
+  }
+}
+
+async function onDrawingFileInputChange(e: Event) {
+  const input = e.target as HTMLInputElement | null;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (input) input.value = "";
+  if (files.length) {
+    await handleDrawingFiles(files);
+  }
+}
+
+async function onComposerPaste(e: ClipboardEvent) {
+  const items = e.clipboardData?.items;
+  if (!items || !items.length) return;
+  const imgFiles: File[] = [];
+  for (const item of Array.from(items)) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) {
+        const ext = item.type.split("/")[1] || "png";
+        imgFiles.push(new File([f], `paste_${Date.now()}.${ext}`, { type: f.type }));
+      }
+    }
+  }
+  if (imgFiles.length) {
+    e.preventDefault();
+    await handleDrawingFiles(imgFiles);
+  }
+}
+
+function onComposerDragOver(e: DragEvent) {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+    drawingDragOver.value = true;
+  }
+}
+
+function onComposerDragLeave() {
+  drawingDragOver.value = false;
+}
+
+async function onComposerDrop(e: DragEvent) {
+  drawingDragOver.value = false;
+  const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+  if (!files.length) return;
+  e.preventDefault();
+  await handleDrawingFiles(files);
+}
+
+function removeUploadedDrawing(imageId: string) {
+  uploadedDrawings.value = uploadedDrawings.value.filter((item) => item.image_id !== imageId);
+  cachedExtractedDims.value = null;
+  cachedDimsImageKey.value = "";
+  if (uploadedDrawings.value.length === 0) {
+    drawingWarnings.value = [];
+  }
+}
+
+function clearUploadedDrawings() {
+  uploadedDrawings.value = [];
+  cachedExtractedDims.value = null;
+  cachedDimsImageKey.value = "";
+  drawingWarnings.value = [];
+}
+
+function openDrawingPreview(item: UploadedDrawingItem) {
+  previewDrawingItem.value = item;
+  previewDrawingOpen.value = true;
+}
+
 async function onRefinePrompt() {
   const text = promptInput.value.trim();
-  if (!text || isBusy.value || refiningPrompt.value) return;
+  const hasDrawings = uploadedDrawings.value.length > 0;
+  if ((!text && !hasDrawings) || isBusy.value || refiningPrompt.value || uploadingDrawings.value) return;
   refiningPrompt.value = true;
   lastErrorDetail.value = "";
   try {
-    const res = await refineCadPrompt(
-      text,
-      session.value?.session_id || null,
-      selectedModelId.value || null,
-    );
-    lastRawPrompt.value = text;
-    promptInput.value = res.refined_prompt;
-    const kbNote = res.kb_tags?.length ? `（已补全：${res.kb_tags.slice(0, 2).join("、")}）` : "";
-    ElMessage.success(`提示词已润色${kbNote}，可微调后直接发送`);
+    if (hasDrawings) {
+      const ids = uploadedDrawings.value.map((d) => d.image_id);
+      const res = await extractDrawingSpec(ids, text, session.value?.session_id || null);
+      if (text) lastRawPrompt.value = text;
+      promptInput.value = res.spec_prompt;
+      cachedExtractedDims.value = res.extracted_dims || null;
+      cachedDimsImageKey.value = ids.join(",");
+      drawingWarnings.value = res.warnings || [];
+      ElMessage.success(
+        `已完成识图融合（${res.model}），请确认尺寸后点击发送`,
+      );
+    } else {
+      const res = await refineCadPrompt(
+        text,
+        session.value?.session_id || null,
+        selectedModelId.value || null,
+      );
+      lastRawPrompt.value = text;
+      promptInput.value = res.refined_prompt;
+      const kbNote = res.kb_tags?.length ? `（已补全：${res.kb_tags.slice(0, 2).join("、")}）` : "";
+      ElMessage.success(`提示词已润色${kbNote}，可微调后直接发送`);
+    }
   } catch (err) {
-    showPersistentError("AI 润色失败", err);
+    showPersistentError(hasDrawings ? "工程图识图融合失败" : "AI 润色失败", err);
   } finally {
     refiningPrompt.value = false;
   }
@@ -460,12 +595,21 @@ function onRestoreRawPrompt() {
 
 async function onGenerate() {
   const text = promptInput.value.trim();
-  if (!text || isBusy.value || refiningPrompt.value) return;
+  const hasDrawings = uploadedDrawings.value.length > 0;
+  if ((!text && !hasDrawings) || isBusy.value || refiningPrompt.value || uploadingDrawings.value) return;
   lastRawPrompt.value = "";
   lastErrorDetail.value = "";
   generating.value = true;
-  streamStage.value = "kb";
-  streamStageText.value = "正在连接建模服务并检索国标知识库...";
+  const refIds = uploadedDrawings.value.map((d) => d.image_id);
+  const reusableDims =
+    hasDrawings && cachedExtractedDims.value && cachedDimsImageKey.value === refIds.join(",")
+      ? cachedExtractedDims.value
+      : null;
+  streamStage.value = hasDrawings && !reusableDims ? "drawing" : "kb";
+  streamStageText.value =
+    hasDrawings && !reusableDims
+      ? `正在精读 ${refIds.length} 张工程图并提取结构化尺寸规格...`
+      : "正在连接建模服务并检索国标知识库...";
   similarHits.value = [];
   similarSummary.value = "";
   try {
@@ -474,15 +618,19 @@ async function onGenerate() {
       session.value?.session_id || null,
       selectedModelId.value || null,
       (ev) => {
-        if (ev.stage && ["kb", "llm", "compile", "vlm", "repair"].includes(ev.stage)) {
-          streamStage.value = ev.stage as "kb" | "llm" | "compile" | "vlm" | "repair";
+        if (ev.stage && ["drawing", "kb", "llm", "compile", "vlm", "repair"].includes(ev.stage)) {
+          streamStage.value = ev.stage as "drawing" | "kb" | "llm" | "compile" | "vlm" | "repair";
         }
         if (ev.message) {
           streamStageText.value = ev.message;
         }
       },
+      hasDrawings
+        ? { referenceImageIds: refIds, extractedDims: reusableDims }
+        : undefined,
     );
     promptInput.value = "";
+    clearUploadedDrawings();
     syncFromSession(res);
     if (res.error) {
       lastErrorDetail.value = `建模未通过验收：${res.error}`;
@@ -576,6 +724,7 @@ function onNewSession() {
   similarHits.value = [];
   similarSummary.value = "";
   promptInput.value = "";
+  clearUploadedDrawings();
   try {
     localStorage.removeItem(LAST_SESSION_KEY);
   } catch {
@@ -891,7 +1040,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="stream-steps">
               <div
-                v-for="(st, idx) in STREAM_STEPS"
+                v-for="(st, idx) in activeStreamSteps"
                 :key="st.key"
                 class="stream-step"
                 :class="{
@@ -930,15 +1079,70 @@ onBeforeUnmount(() => {
           <div class="error-persist-banner__body">{{ lastErrorDetail }}</div>
         </div>
 
-        <div class="chat-composer">
+        <div
+          class="chat-composer"
+          :class="{ 'chat-composer--dragover': drawingDragOver }"
+          @dragover="onComposerDragOver"
+          @dragleave="onComposerDragLeave"
+          @drop="onComposerDrop"
+        >
+          <input
+            ref="drawingFileInputRef"
+            type="file"
+            accept=".png,.jpg,.jpeg,.webp,.pdf"
+            multiple
+            style="display: none"
+            @change="onDrawingFileInputChange"
+          />
+
+          <div v-if="uploadedDrawings.length" class="drawing-strip">
+            <div class="drawing-strip__head">
+              <span class="drawing-strip__title">
+                参考工程图（{{ uploadedDrawings.length }}/4）
+                <span v-if="cachedExtractedDims" class="drawing-strip__fused">· 已识图融合</span>
+              </span>
+              <button type="button" class="drawing-strip__clear" @click="clearUploadedDrawings">清空</button>
+            </div>
+            <div class="drawing-strip__list">
+              <div v-for="item in uploadedDrawings" :key="item.image_id" class="drawing-thumb">
+                <img
+                  :src="item.thumbnail_data_url"
+                  :alt="item.filename"
+                  class="drawing-thumb__img"
+                  title="点击放大查看"
+                  @click="openDrawingPreview(item)"
+                />
+                <button
+                  type="button"
+                  class="drawing-thumb__rm"
+                  title="移除此图"
+                  @click.stop="removeUploadedDrawing(item.image_id)"
+                >
+                  ×
+                </button>
+                <div class="drawing-thumb__name" :title="item.filename">{{ item.filename }}</div>
+              </div>
+            </div>
+            <div v-if="drawingWarnings.length" class="drawing-warnings">
+              <div v-for="(w, wi) in drawingWarnings.slice(0, 3)" :key="wi" class="drawing-warnings__item">
+                ⚠ {{ w }}
+              </div>
+            </div>
+          </div>
+
           <el-input
             v-model="promptInput"
             type="textarea"
             :autosize="{ minRows: 2, maxRows: 4 }"
             resize="none"
             :disabled="isBusy"
-            placeholder="输入零件描述或修改要求（Enter 发送，Shift+Enter 换行）"
+            :placeholder="
+              uploadedDrawings.length
+                ? '可选：补充修改指令或直接点「✨ 识图融合」/「发送」（支持 Ctrl+V 粘贴截图）'
+                : '输入零件描述或修改要求（支持拖拽或 Ctrl+V 粘贴工程图，Enter 发送）'
+            "
             @keydown="onPromptKeydown"
+            @paste="onComposerPaste"
           />
           <div class="composer-actions">
             <span class="composer-hint">
@@ -957,19 +1161,33 @@ onBeforeUnmount(() => {
               <el-button
                 size="small"
                 plain
+                :loading="uploadingDrawings"
+                :disabled="generating || rebuilding || refiningPrompt || uploadedDrawings.length >= 4"
+                title="可选附加 2D 工程图 / 三视图 / 剖视图（PNG/JPG/WebP/PDF，最多 4 张，也支持拖拽与 Ctrl+V 粘贴）"
+                @click="onTriggerDrawingPicker"
+              >
+                📎 附图{{ uploadedDrawings.length ? `(${uploadedDrawings.length})` : "" }}
+              </el-button>
+              <el-button
+                size="small"
+                plain
                 type="info"
                 :loading="refiningPrompt"
-                :disabled="!promptInput.trim() || generating || rebuilding"
-                title="自动将大白话补全为含基准坐标系、正反面分工、防干涉约束与国标尺寸的工业级提示词"
+                :disabled="(!promptInput.trim() && uploadedDrawings.length === 0) || generating || rebuilding || uploadingDrawings"
+                :title="
+                  uploadedDrawings.length
+                    ? '先用视觉大模型精读工程图并与文字融合，生成可编辑的 5 段式工程提示词后再发送'
+                    : '自动将大白话补全为含基准坐标系、正反面分工、防干涉约束与国标尺寸的工业级提示词'
+                "
                 @click="onRefinePrompt"
               >
-                ✨ AI 润色
+                {{ uploadedDrawings.length ? "✨ 识图融合" : "✨ AI 润色" }}
               </el-button>
               <el-button
                 type="primary"
                 size="small"
                 :loading="generating"
-                :disabled="!promptInput.trim() || rebuilding || refiningPrompt"
+                :disabled="(!promptInput.trim() && uploadedDrawings.length === 0) || rebuilding || refiningPrompt || uploadingDrawings"
                 @click="onGenerate"
               >
                 发送
@@ -977,6 +1195,21 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <el-dialog
+          v-model="previewDrawingOpen"
+          :title="previewDrawingItem ? `参考工程图：${previewDrawingItem.filename}` : '参考工程图预览'"
+          width="680px"
+          append-to-body
+        >
+          <div v-if="previewDrawingItem" class="drawing-preview-modal">
+            <img :src="previewDrawingItem.thumbnail_data_url" :alt="previewDrawingItem.filename" />
+            <div class="drawing-preview-modal__meta">
+              分辨率：{{ previewDrawingItem.width }} × {{ previewDrawingItem.height }} px ·
+              来源：{{ previewDrawingItem.source_type === "pdf_page" ? `PDF 第 ${previewDrawingItem.page_number} 页` : "图片" }}
+            </div>
+          </div>
+        </el-dialog>
       </template>
 
       <!-- 外观概念 3D 模式左栏 -->
@@ -2392,6 +2625,136 @@ onBeforeUnmount(() => {
   gap: 6px;
   padding-top: 8px;
   border-top: 1px solid var(--el-border-color-lighter);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.chat-composer--dragover {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  border-radius: 6px;
+}
+
+.drawing-strip {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drawing-strip__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--ind-text-secondary);
+}
+
+.drawing-strip__fused {
+  color: #34d399;
+  font-weight: 600;
+}
+
+.drawing-strip__clear {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.drawing-strip__clear:hover {
+  color: #f87171;
+}
+
+.drawing-strip__list {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.drawing-thumb {
+  position: relative;
+  width: 62px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drawing-thumb__img {
+  width: 62px;
+  height: 46px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #ffffff;
+  cursor: zoom-in;
+}
+
+.drawing-thumb__rm {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(15, 23, 42, 0.88);
+  color: #f8fafc;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.drawing-thumb__rm:hover {
+  background: #ef4444;
+}
+
+.drawing-thumb__name {
+  font-size: 10px;
+  color: var(--ind-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drawing-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+  border-top: 1px dashed rgba(251, 191, 36, 0.25);
+}
+
+.drawing-warnings__item {
+  font-size: 11px;
+  color: #fbbf24;
+  line-height: 1.4;
+}
+
+.drawing-preview-modal {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.drawing-preview-modal img {
+  max-width: 100%;
+  max-height: 65vh;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #ffffff;
+}
+
+.drawing-preview-modal__meta {
+  font-size: 12px;
+  color: var(--ind-text-secondary);
 }
 
 .composer-actions {
