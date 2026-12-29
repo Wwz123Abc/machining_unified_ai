@@ -38,7 +38,7 @@ _CRITIC_SYSTEM_PROMPT = """你是一位极其严谨的工业级机械 CAD 质量
 你将看到：
 1. 3D 机械零件的「四视图工程投影图」（主视图、左视图、俯视图、等轴测图）；
 2. 用户的原始设计需求；
-3. OpenCASCADE 内核直接从最终 B-Rep/STEP 实体测得的【精确几何实测事实】（包括：按直径统计的完整孔数量表、被切残的非完整圆柱孔清单、各 Z 高度水平面分层面积统计、以及装配体干涉清单）。
+3. OpenCASCADE 内核直接从最终 B-Rep/STEP 实体测得的【精确几何实测事实】（包括：按直径统计的完整孔数量表、腰形槽特征清单、被切残的非完整圆柱孔清单、各 Z 高度水平面分层面积统计、以及装配体干涉清单）。
 
 请严格把「用户需求」与「四视图 + OCCT 精确几何实测事实」逐项比对，重点拦截以下硬伤：
 1. **孔数与沉孔核对**：若用户明确要求 N 个某规格孔或沉头孔（如 16×M6 过孔配 Ø11 沉孔），但 OCCT 实测孔表中对应直径的孔数量明显不足或沉孔为 0 个，**必须判 approved=false**；
@@ -68,6 +68,14 @@ def _format_geometry_audit_for_vlm(metrics: dict[str, Any]) -> str:
         lines.append(f"- OCCT 实测完整圆柱孔表：{h_str}")
     else:
         lines.append("- OCCT 实测完整圆柱孔表：无完整圆柱孔")
+
+    slot_summary = audit.get("slot_summary") or []
+    if slot_summary:
+        s_str = "；".join(
+            f"{s['width_mm']}×{s['length_mm']}mm @({s['center_xy'][0]},{s['center_xy'][1]}) (Z:{s['z_range'][0]}~{s['z_range'][1]})"
+            for s in slot_summary[:8]
+        )
+        lines.append(f"- OCCT 实测腰形槽特征（共 {len(slot_summary)} 个）：{s_str}")
 
     partial_holes = audit.get("partial_holes") or []
     if partial_holes:

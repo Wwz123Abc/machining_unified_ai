@@ -2174,3 +2174,65 @@ def test_audit_p1_null_response_guard_and_side_xy_verification(monkeypatch):
             }]},
         )
         assert any("孔位坐标偏差" in x for x in v_bad_xy["issues"]), v_bad_xy
+
+
+def test_stadium_slot_exempt_from_partial_broken_holes():
+    """回归：标准腰形槽（无论 SlotOverall、Rectangle+2×Circle 或任意角度旋转）
+    两端天然为 180° 半圆柱面 + 两条平行直壁，必须归类到 slot_summary，
+    严禁被误判为 partial_holes / PARTIAL_BROKEN_HOLES。
+    """
+    import tempfile
+    from pathlib import Path
+    from machining_unified.text_to_cad.sandbox import execute_cad_script
+    from machining_unified.text_to_cad.dfm import evaluate_dfm
+    from machining_unified.text_to_cad.visual_critic import _format_geometry_audit_for_vlm
+
+    # 1. 复现 6205 轴承座左右 2× 12×22mm 腰形安装槽（Rectangle + 2×Circle 写法）
+    pillow_slot_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(140, 44, 16, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        for cx in (-52.0, 52.0):\n"
+        "            with BuildSketch(Plane.XY.offset(-1.0)):\n"
+        "                with Locations((cx, 0.0)):\n"
+        "                    Rectangle(10.0, 12.0)\n"
+        "                with Locations((cx - 5.0, 0.0), (cx + 5.0, 0.0)):\n"
+        "                    Circle(6.0)\n"
+        "            extrude(amount=18.0, mode=Mode.SUBTRACT)\n"
+        "    return p.part\n"
+    )
+    # 2. SlotOverall + 45° 旋转腰形槽（10×24mm）
+    rotated_slot_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(100, 80, 12, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with BuildSketch(Plane.XY.offset(-1.0)):\n"
+        "            with Locations(Pos(15.0, -10.0) * Rot(0, 0, 45)):\n"
+        "                SlotOverall(24.0, 10.0)\n"
+        "        extrude(amount=14.0, mode=Mode.SUBTRACT)\n"
+        "    return p.part\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        r1 = execute_cad_script(pillow_slot_code, Path(tmp) / "pillow_slots", use_cache=False, preview_only=True)
+        assert r1.ok, r1.error
+        audit1 = r1.metrics.get("geometry_audit") or {}
+        assert audit1.get("partial_holes") == [], audit1
+        slots1 = audit1.get("slot_summary") or []
+        assert len(slots1) == 2, slots1
+        for s in slots1:
+            assert abs(s["width_mm"] - 12.0) <= 0.2 and abs(s["length_mm"] - 22.0) <= 0.2, s
+        dfm1 = evaluate_dfm(r1.metrics)
+        assert not any(c["code"] == "PARTIAL_BROKEN_HOLES" for c in dfm1["checks"]), dfm1
+        vlm_txt1 = _format_geometry_audit_for_vlm(r1.metrics)
+        assert "腰形槽特征（共 2 个）" in vlm_txt1, vlm_txt1
+        assert "切残" not in vlm_txt1, vlm_txt1
+
+        r2 = execute_cad_script(rotated_slot_code, Path(tmp) / "rot_slot", use_cache=False, preview_only=True)
+        assert r2.ok, r2.error
+        audit2 = r2.metrics.get("geometry_audit") or {}
+        assert audit2.get("partial_holes") == [], audit2
+        slots2 = audit2.get("slot_summary") or []
+        assert len(slots2) == 1, slots2
+        assert abs(slots2[0]["width_mm"] - 10.0) <= 0.2 and abs(slots2[0]["length_mm"] - 24.0) <= 0.2, slots2

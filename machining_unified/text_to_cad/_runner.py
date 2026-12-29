@@ -349,9 +349,10 @@ def _detect_assembly_interferences(
 
 
 def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
-    """基于最终 B-Rep 实体提取结构化几何审图事实：孔表、残缺孔、Z 分层、圆柱/圆环弯头/圆锥特征。"""
+    """基于最终 B-Rep 实体提取结构化几何审图事实：孔表、腰形槽、残缺孔、Z 分层、圆柱/圆环弯头/圆锥特征。"""
     facts: dict[str, Any] = {
         "hole_summary": [],
+        "slot_summary": [],
         "partial_holes": [],
         "z_face_layers": [],
         "cylinders_summary": [],
@@ -393,11 +394,40 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
             middle.sort(key=lambda x: x["z_mm"])
             facts["z_face_layers"] = [layers[0], *middle, layers[-1]]
 
-        # 2. 圆柱面盘点：按同轴中心 (x, y) + 直径聚合完整孔，并识别被槽壁/边缘切残的半圆孔
-        # 先按 (x, y, d) 聚合可能被分割的同轴圆柱面
+        # 2. 圆柱面盘点：按同轴中心 (x, y) + 直径聚合完整孔，识别腰形槽（成对半圆 + 平行直壁），并捕获被槽壁/边缘切残的半圆孔
+        # 先收集竖直平面直壁，供腰形槽（Slot）识别豁免使用
+        vert_planes: list[dict[str, Any]] = []
         cyl_groups: list[dict[str, Any]] = []
         for face in list(shape.faces())[:400]:
-            if face.geom_type != GeomType.CYLINDER:
+            gt = face.geom_type
+            if gt == GeomType.PLANE:
+                try:
+                    n = face.normal_at()
+                    if abs(float(n.Z)) > 0.1:
+                        continue
+                    fbb = face.bounding_box()
+                    z0, z1 = float(fbb.min.Z), float(fbb.max.Z)
+                    if (z1 - z0) < 1.5:
+                        continue
+                    span_xy = math.hypot(float(fbb.max.X - fbb.min.X), float(fbb.max.Y - fbb.min.Y))
+                    if span_xy < 0.4:
+                        continue
+                    fc = fbb.center()
+                    vert_planes.append(
+                        {
+                            "nx": float(n.X),
+                            "ny": float(n.Y),
+                            "cx": float(fc.X),
+                            "cy": float(fc.Y),
+                            "z0": z0,
+                            "z1": z1,
+                            "span_xy": span_xy,
+                        }
+                    )
+                except Exception:
+                    continue
+                continue
+            if gt != GeomType.CYLINDER:
                 continue
             try:
                 r = float(getattr(face, "radius", 0.0) or 0.0)
@@ -412,8 +442,15 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                 n = face.normal_at()
                 if abs(float(n.Z)) > 0.2:
                     continue
-                cx = float(fbb.center().X)
-                cy = float(fbb.center().Y)
+                ax = getattr(face, "axis_of_rotation", None)
+                apos = ax.position if ax is not None else fbb.center()
+                cx = float(apos.X)
+                cy = float(apos.Y)
+                try:
+                    fmid = face.center()
+                    mid_x, mid_y = float(fmid.X), float(fmid.Y)
+                except Exception:
+                    mid_x, mid_y = float(fbb.center().X), float(fbb.center().Y)
                 area = float(getattr(face, "area", 0.0) or 0.0)
                 d_mm = round(r * 2.0, 2)
                 matched = None
@@ -426,34 +463,142 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                         matched = g
                         break
                 if matched is not None:
-                    matched["area"] += area
+                    total_a = matched["area"] + area
+                    if total_a > 1e-6:
+                        matched["mid_x"] = (matched["mid_x"] * matched["area"] + mid_x * area) / total_a
+                        matched["mid_y"] = (matched["mid_y"] * matched["area"] + mid_y * area) / total_a
+                    matched["area"] = total_a
                     matched["z0"] = min(matched["z0"], z0)
                     matched["z1"] = max(matched["z1"], z1)
                 else:
                     cyl_groups.append(
-                        {"d_mm": d_mm, "r": r, "cx": cx, "cy": cy, "z0": z0, "z1": z1, "area": area}
+                        {
+                            "d_mm": d_mm,
+                            "r": r,
+                            "cx": cx,
+                            "cy": cy,
+                            "mid_x": mid_x,
+                            "mid_y": mid_y,
+                            "z0": z0,
+                            "z1": z1,
+                            "area": area,
+                        }
                     )
             except Exception:
                 continue
 
         by_diameter: dict[float, list[dict[str, Any]]] = defaultdict(list)
-        partial_holes: list[dict[str, Any]] = []
+        partial_candidates: list[dict[str, Any]] = []
         for g in cyl_groups:
             h = max(g["z1"] - g["z0"], 0.05)
             full_area = 2.0 * math.pi * g["r"] * h
             ratio = g["area"] / max(full_area, 1e-6)
+            g["ratio"] = ratio
             if ratio >= 0.78:
                 by_diameter[g["d_mm"]].append(g)
             elif 0.38 <= ratio < 0.78 and h >= 2.0:
-                # 排除 0.25 左右的 90° 四分之一圆角，专门捕获被槽壁/边切残的非完整孔
-                partial_holes.append(
+                partial_candidates.append(g)
+
+        # 2.5 腰形槽（Stadium/Obround Slot）配对识别与豁免：
+        # 两个同径、同 Z 区间、背向而立的 ~180° 半圆柱面 + 两侧平行相切的竖直平面直壁 = 标准腰形槽，绝非残缺孔
+        used_as_slot: set[int] = set()
+        slot_summary: list[dict[str, Any]] = []
+        for i in range(len(partial_candidates)):
+            if i in used_as_slot:
+                continue
+            a = partial_candidates[i]
+            if not (0.42 <= a["ratio"] <= 0.58):
+                continue
+            best_j = None
+            best_dist = float("inf")
+            for j in range(i + 1, len(partial_candidates)):
+                if j in used_as_slot:
+                    continue
+                b = partial_candidates[j]
+                if not (0.42 <= b["ratio"] <= 0.58):
+                    continue
+                if abs(a["d_mm"] - b["d_mm"]) > 0.15:
+                    continue
+                if abs(a["z0"] - b["z0"]) > 0.35 or abs(a["z1"] - b["z1"]) > 0.35:
+                    continue
+                dx = b["cx"] - a["cx"]
+                dy = b["cy"] - a["cy"]
+                sep = math.hypot(dx, dy)
+                if sep < 0.5 or sep >= best_dist:
+                    continue
+                ux, uy = dx / sep, dy / sep
+                # 两端半圆必须背向而立（a 的弧心朝 -u，b 的弧心朝 +u）
+                r = (a["r"] + b["r"]) / 2.0
+                dot_a = (a["mid_x"] - a["cx"]) * ux + (a["mid_y"] - a["cy"]) * uy
+                dot_b = (b["mid_x"] - b["cx"]) * ux + (b["mid_y"] - b["cy"]) * uy
+                if dot_a > -0.35 * r or dot_b < 0.35 * r:
+                    continue
+                # 检查连接两端半圆的两条平行相切竖直平面直壁（分别位于 +perp 与 -perp 侧，距轴线 ≈ r）
+                px, py = -uy, ux
+                has_pos_wall = False
+                has_neg_wall = False
+                z0_slot = min(a["z0"], b["z0"])
+                z1_slot = max(a["z1"], b["z1"])
+                for wp in vert_planes:
+                    if abs(wp["z0"] - z0_slot) > 0.45 or abs(wp["z1"] - z1_slot) > 0.45:
+                        continue
+                    # 平面法向垂直于槽轴线 u
+                    if abs(wp["nx"] * ux + wp["ny"] * uy) > 0.18:
+                        continue
+                    # 平面中心落在两圆心之间，且距槽中心线垂直距离 ≈ r
+                    rel_x = wp["cx"] - a["cx"]
+                    rel_y = wp["cy"] - a["cy"]
+                    proj_u = rel_x * ux + rel_y * uy
+                    proj_p = rel_x * px + rel_y * py
+                    if not (-0.6 <= proj_u <= sep + 0.6):
+                        continue
+                    if abs(abs(proj_p) - r) > 0.35:
+                        continue
+                    if abs(wp["span_xy"] - sep) > max(1.2, 0.28 * sep):
+                        continue
+                    if proj_p > 0:
+                        has_pos_wall = True
+                    else:
+                        has_neg_wall = True
+                    if has_pos_wall and has_neg_wall:
+                        break
+                if has_pos_wall and has_neg_wall:
+                    best_j = j
+                    best_dist = sep
+            if best_j is not None:
+                b = partial_candidates[best_j]
+                used_as_slot.add(i)
+                used_as_slot.add(best_j)
+                slot_w = round((a["d_mm"] + b["d_mm"]) / 2.0, 2)
+                slot_l = round(best_dist + slot_w, 2)
+                slot_summary.append(
                     {
-                        "diameter_mm": g["d_mm"],
-                        "center_xy": [round(g["cx"], 1), round(g["cy"], 1)],
-                        "z_range": [round(g["z0"], 1), round(g["z1"], 1)],
-                        "completeness": round(ratio, 2),
+                        "width_mm": slot_w,
+                        "length_mm": slot_l,
+                        "center_xy": [
+                            round((a["cx"] + b["cx"]) / 2.0, 2),
+                            round((a["cy"] + b["cy"]) / 2.0, 2),
+                        ],
+                        "z_range": [
+                            round(min(a["z0"], b["z0"]), 1),
+                            round(max(a["z1"], b["z1"]), 1),
+                        ],
                     }
                 )
+
+        partial_holes: list[dict[str, Any]] = []
+        for idx_p, g in enumerate(partial_candidates):
+            if idx_p in used_as_slot:
+                continue
+            # 排除 0.25 左右的 90° 四分之一圆角与已识别的腰形槽端弧，专门捕获被槽壁/边切残的非完整孔
+            partial_holes.append(
+                {
+                    "diameter_mm": g["d_mm"],
+                    "center_xy": [round(g["cx"], 1), round(g["cy"], 1)],
+                    "z_range": [round(g["z0"], 1), round(g["z1"], 1)],
+                    "completeness": round(g["ratio"], 2),
+                }
+            )
 
         for d_mm in sorted(by_diameter.keys()):
             items = by_diameter[d_mm]
@@ -467,6 +612,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     "centers_xy": [[round(it["cx"], 2), round(it["cy"], 2)] for it in items[:32]],
                 }
             )
+        facts["slot_summary"] = slot_summary[:16]
         facts["partial_holes"] = partial_holes[:12]
 
         # 3. 通用圆柱面（含水平/竖直轴，供弯杆水平段中心高度、销轴、套筒验收）、圆环弯头面与圆锥面提取
