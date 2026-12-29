@@ -425,10 +425,14 @@ _MODELING_STRATEGIES: list[ModelingStrategy] = [
     ModelingStrategy(
         id="counterbore_hole",
         feature_name="沉头孔",
-        keywords=("沉头孔", "沉孔", "埋头孔", "counterbore", "countersink"),
-        primary_method="使用过孔圆柱 + 沉头圆柱组合 Mode.SUBTRACT（明确沉孔底面 Z 或沉孔深度，通孔上下各多伸 1mm）",
-        fallback_method="在顶面使用 CounterBoreHole(radius, counter_bore_radius, counter_bore_depth, depth)",
-        constraints=("过孔与沉孔严格同轴", "明确沉孔底面 Z 高度或深度，不随意使用默认深度覆盖图纸"),
+        keywords=("沉头孔", "沉孔", "埋头孔", "反面", "counterbore", "countersink"),
+        primary_method="使用过孔 Cylinder + 沉头 Cylinder 组合 Mode.SUBTRACT（正面沉孔从 Z=T-cb_depth 向上切至 Z=T+1；反面/底面沉孔从 Z=-1 向上切至 Z=cb_depth；通孔从 Z=-1 向上高 T+2）",
+        fallback_method="正面顶面可用 CounterBoreHole，但反面（底面 Z=0 向上）严禁直接用 CounterBoreHole（它会向 -Z 钻入空气！），反面必须用 Cylinder(..., align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)",
+        constraints=(
+            "过孔与沉孔严格同轴",
+            "明确沉孔在正面（Z=T 向下）还是反面（Z=0 向上），反面沉孔严禁钻入空气",
+            "明确沉孔底面 Z 高度或深度，不随意使用默认深度覆盖图纸",
+        ),
     ),
     ModelingStrategy(
         id="hole_array",
