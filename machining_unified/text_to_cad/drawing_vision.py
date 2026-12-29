@@ -59,6 +59,7 @@ _DRAWING_EXTRACTION_SYSTEM_PROMPT = """你是一位资深的机械设计工程�
 5. 统一各视图坐标系基准（板件/支架类默认底面 Z=0、中心在 X=0, Y=0；回转体轴线沿 Z 轴）；
 6. 跨视图关联同一特征（例如俯视图的圆孔 + 主/剖视图的孔深或沉孔底面高度）；
 7. 逐项提取明确标注尺寸（外包长宽高、各平台 Z 高度、孔径、沉孔径与孔底 Z 或深度、孔中心坐标/孔距、圆角/倒角）；
+   - **特别注意工程图孔深符号 `⤓` / `↧` 与沉孔符号 `⌴` 的区分**：例如 `3 × Ø3.30 ⤓ 10.10` / `M4-6H ⤓ 8` 中的 `10.10` 和 `8` 是**孔深（`depth`）**，**绝不是沉孔直径（`counterbore_diameter`）**！只有明确出现沉孔符号 `⌴` 或“沉孔 ØX”时才填写 `counterbore_diameter`，否则必须填 `null`。
 8. 生成 5 段式工程提示词 + 结构化 JSON，对模糊或未标注尺寸明确标记来源与待确认警告。
 
 ## 文字与图纸冲突 6 级优先级（必须严格遵守）
@@ -904,7 +905,13 @@ def verify_metrics_against_spec_detailed(
                         cb_dia = float(cb_dia_raw)
                     except (TypeError, ValueError):
                         cb_dia = 0.0
-                    if cb_dia > t_dia:
+                    # 物理合理性防呆：若识别出的沉孔直径 > 2.6×通孔径（如把 Ø3.3 孔深 10.1 误认成 Ø10.1 沉孔），
+                    # 降级为待确认而非死磕硬拦截，避免陷入物理上不可能满足的修复死循环
+                    if cb_dia > t_dia and cb_dia > 2.6 * t_dia:
+                        unverified.append(
+                            f"孔组 #{idx} 识别到异常偏大沉孔 Ø{cb_dia:g}mm（远超通孔 Ø{t_dia:g}mm 的 2.6 倍，疑似将孔深符号 ⤓ 误识别为沉孔），已跳过硬拦截"
+                        )
+                    elif cb_dia > t_dia:
                         cb_cnt, _ = _consume(cb_pool, cb_dia, t_cnt)
                         if cb_cnt < t_cnt:
                             issues.append(
