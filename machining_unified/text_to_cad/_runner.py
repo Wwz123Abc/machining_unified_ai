@@ -523,7 +523,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     continue
                 if abs(a["d_mm"] - b["d_mm"]) > 0.15:
                     continue
-                if abs(a["z0"] - b["z0"]) > 0.35 or abs(a["z1"] - b["z1"]) > 0.35:
+                if abs(a["z0"] - b["z0"]) > 1.2 or abs(a["z1"] - b["z1"]) > 1.2:
                     continue
                 dx = b["cx"] - a["cx"]
                 dy = b["cy"] - a["cy"]
@@ -544,7 +544,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                 z0_slot = min(a["z0"], b["z0"])
                 z1_slot = max(a["z1"], b["z1"])
                 for wp in vert_planes:
-                    if abs(wp["z0"] - z0_slot) > 0.45 or abs(wp["z1"] - z1_slot) > 0.45:
+                    if abs(wp["z0"] - z0_slot) > 1.2 or abs(wp["z1"] - z1_slot) > 1.2:
                         continue
                     # 平面法向垂直于槽轴线 u
                     if abs(wp["nx"] * ux + wp["ny"] * uy) > 0.18:

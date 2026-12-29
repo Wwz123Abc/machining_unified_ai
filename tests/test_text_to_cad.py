@@ -2233,6 +2233,7 @@ def test_stadium_slot_exempt_from_partial_broken_holes():
         assert not any(c["code"] == "PARTIAL_BROKEN_HOLES" for c in dfm1["checks"]), dfm1
         vlm_txt1 = _format_geometry_audit_for_vlm(r1.metrics)
         assert "腰形槽特征（共 2 个）" in vlm_txt1, vlm_txt1
+        assert "水平轴(X/Y向)圆柱/轴承孔" in vlm_txt1 and "Ø52.0mm" in vlm_txt1, vlm_txt1
         assert "切残" not in vlm_txt1, vlm_txt1
 
         r2 = execute_cad_script(rotated_slot_code, Path(tmp) / "rot_slot", use_cache=False, preview_only=True)

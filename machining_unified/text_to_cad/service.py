@@ -475,7 +475,8 @@ def _check_geometry_integrity(
     if solids > 1 and not allow_multi_solid:
         return (
             f"检测到生成的模型包含 {solids} 个分离的悬空实体，但需求是单个零件。"
-            "请确保所有加强筋、凸台或子特征与主体有至少 0.5mm 重叠融合，最终合并为单一实体（solids=1）。"
+            "请确保所有加强筋、凸台或子特征与主体有至少 0.5mm 重叠融合，"
+            "同时检查是否因孔径/槽宽大于立板或主体壁宽而把实体切穿断开（例如轴承座立板宽度必须大于轴承孔外径 + 2×壁厚），最终合并为单一实体（solids=1）。"
         )
     if not bool((res.metrics or {}).get("is_valid", True)):
         return "生成的 B-Rep 实体未通过 OpenCASCADE 有效性检验（可能存在自相交或非法倒角），请简化倒角/布尔运算。"

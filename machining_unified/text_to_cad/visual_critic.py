@@ -41,7 +41,7 @@ _CRITIC_SYSTEM_PROMPT = """你是一位极其严谨的工业级机械 CAD 质量
 3. OpenCASCADE 内核直接从最终 B-Rep/STEP 实体测得的【精确几何实测事实】（包括：按直径统计的完整孔数量表、腰形槽特征清单、被切残的非完整圆柱孔清单、各 Z 高度水平面分层面积统计、以及装配体干涉清单）。
 
 请严格把「用户需求」与「四视图 + OCCT 精确几何实测事实」逐项比对，重点拦截以下硬伤：
-1. **孔数与沉孔核对**：若用户明确要求 N 个某规格孔或沉头孔（如 16×M6 过孔配 Ø11 沉孔），但 OCCT 实测孔表中对应直径的孔数量明显不足或沉孔为 0 个，**必须判 approved=false**；
+1. **孔数与沉孔核对**：若用户明确要求 N 个某规格孔、水平轴承孔或沉头孔（如 16×M6 过孔配 Ø11 沉孔、沿 Y 向 Ø52 轴承孔），请综合核对【竖直轴(Z向)圆柱孔表】与【水平轴(X/Y向)圆柱/轴承孔】两张实测表（不可只看竖直孔表误判水平孔缺失），仅当两张表均明显缺失或沉孔为 0 个时**判 approved=false**；
 2. **正反面与结构方向核对**：若用户要求“背面减重格栅/底面凹槽”，但实测 Z=0 背面仅为 1 个纯平面而顶面 Z=max 被大槽切碎，**必须判 approved=false**；
 3. **残缺孔与特征干涉**：若实测存在被槽壁/边缘切残的非完整圆柱孔（partial_holes），或明显轮廓/比例/密封槽缺失错误，**必须判 approved=false**；
 4. 仅返回严格的 JSON 对象（不要包裹 markdown 以外的多余文字）：
@@ -65,9 +65,57 @@ def _format_geometry_audit_for_vlm(metrics: dict[str, Any]) -> str:
             f"Ø{h['diameter_mm']}mm × {h['count']}个 (Z:{h['z_range'][0]}~{h['z_range'][1]})"
             for h in hole_summary
         )
-        lines.append(f"- OCCT 实测完整圆柱孔表：{h_str}")
+        lines.append(f"- OCCT 实测竖直轴(Z向)完整圆柱孔表：{h_str}")
     else:
-        lines.append("- OCCT 实测完整圆柱孔表：无完整圆柱孔")
+        lines.append("- OCCT 实测竖直轴(Z向)完整圆柱孔表：无竖直轴完整圆柱孔")
+
+    # 补充水平轴（X/Y向）圆柱/轴承孔/侧面通孔，防止 VLM 只看竖直孔表误判水平轴承孔缺失
+    cyls_all = audit.get("cylinders_summary") or []
+    horiz_cyls: list[dict[str, Any]] = []
+    for c in cyls_all:
+        if not isinstance(c, dict):
+            continue
+        ax = c.get("axis") or [0, 0, 1]
+        ctr = c.get("center") or [0, 0, 0]
+        try:
+            d_mm = float(c.get("diameter_mm") or 0.0)
+            span_mm = float(c.get("span_mm") or 0.0)
+            az = abs(float(ax[2]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if d_mm < 1.0 or span_mm < 1.0 or az >= 0.25:
+            continue
+        is_x = abs(float(ax[0])) >= abs(float(ax[1]))
+        axis_label = "X轴" if is_x else "Y轴"
+        p_u = float(ctr[1]) if is_x else float(ctr[0])
+        p_v = float(ctr[2])
+        dup = False
+        for ex in horiz_cyls:
+            if (
+                ex["axis_label"] == axis_label
+                and abs(ex["diameter_mm"] - d_mm) <= 0.2
+                and abs(ex["u"] - p_u) <= 0.8
+                and abs(ex["v"] - p_v) <= 0.8
+            ):
+                ex["span_mm"] = max(ex["span_mm"], span_mm)
+                dup = True
+                break
+        if not dup:
+            horiz_cyls.append(
+                {
+                    "diameter_mm": round(d_mm, 2),
+                    "axis_label": axis_label,
+                    "span_mm": round(span_mm, 1),
+                    "u": p_u,
+                    "v": round(p_v, 1),
+                }
+            )
+    if horiz_cyls:
+        hc_str = "；".join(
+            f"Ø{hc['diameter_mm']}mm (沿{hc['axis_label']}, 长度{hc['span_mm']}mm, 中心Z={hc['v']}mm)"
+            for hc in horiz_cyls[:8]
+        )
+        lines.append(f"- OCCT 实测水平轴(X/Y向)圆柱/轴承孔：{hc_str}")
 
     slot_summary = audit.get("slot_summary") or []
     if slot_summary:
