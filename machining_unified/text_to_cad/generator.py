@@ -319,7 +319,7 @@ def _invoke_chat(
             f"模型「{cfg.label}」尚未配置密钥（{cfg.missing_env_hint}）。"
             "请切换到已配置的模型，或在服务器 .env 中补充密钥。"
         )
-    timeout = 180.0 if cfg.is_reasoning else 90.0
+    timeout = 300.0 if cfg.is_reasoning else 90.0
     client = OpenAI(api_key=cfg.api_key, base_url=cfg.base_url, timeout=timeout, max_retries=1)
 
     kwargs: dict[str, Any] = {
@@ -341,33 +341,58 @@ def _invoke_chat(
         p_tok = 0
         c_tok = 0
         last_report = 0
-        stream = client.chat.completions.create(**kwargs)
-        for chunk in stream:
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                p_tok = int(getattr(usage, "prompt_tokens", 0) or p_tok)
-                c_tok = int(getattr(usage, "completion_tokens", 0) or c_tok)
-            choices = getattr(chunk, "choices", None) or []
-            if not choices:
-                continue
-            delta = getattr(choices[0], "delta", None)
-            if delta is None:
-                continue
-            r_text = getattr(delta, "reasoning_content", None) or ""
-            c_text = getattr(delta, "content", None) or ""
-            if r_text:
-                reasoning_chars += len(r_text)
-            if c_text:
-                chunks.append(c_text)
-            total_chars = sum(len(x) for x in chunks)
-            if (total_chars + reasoning_chars) - last_report >= 180:
-                last_report = total_chars + reasoning_chars
-                on_progress(total_chars, reasoning_chars)
-        return "".join(chunks).strip(), p_tok, c_tok
+        try:
+            stream = client.chat.completions.create(**kwargs)
+            for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    p_tok = int(getattr(usage, "prompt_tokens", 0) or p_tok)
+                    c_tok = int(getattr(usage, "completion_tokens", 0) or c_tok)
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                r_text = getattr(delta, "reasoning_content", None) or ""
+                c_text = getattr(delta, "content", None) or ""
+                if r_text:
+                    reasoning_chars += len(r_text)
+                if c_text:
+                    chunks.append(c_text)
+                total_chars = sum(len(x) for x in chunks)
+                if (total_chars + reasoning_chars) - last_report >= 180:
+                    last_report = total_chars + reasoning_chars
+                    on_progress(total_chars, reasoning_chars)
+            return "".join(chunks).strip(), p_tok, c_tok
+        except Exception as stream_exc:  # noqa: BLE001 - 流式断流自动恢复
+            partial_text = "".join(chunks).strip()
+            if partial_text and "def build(" in partial_text:
+                _, extracted = extract_python_code(partial_text)
+                if extracted:
+                    logger.warning("LLM 流式连接在末尾断开，但已提取完整代码，继续编译：%s", stream_exc)
+                    return partial_text, p_tok, c_tok
+            logger.warning("LLM 流式连接中断（%s），自动降级为非流式重试一次", stream_exc)
+            kwargs.pop("stream", None)
+            kwargs.pop("stream_options", None)
 
-    response = client.chat.completions.create(**kwargs)
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        err_s = str(exc)
+        if "incomplete chunked read" in err_s or "peer closed connection" in err_s:
+            raise RuntimeError(
+                f"模型「{cfg.label}」上游流式连接中途断开且重试失败（DeepSeek 服务端瞬时负载波动）。"
+                "请稍后重试，或切换为 DeepSeek Chat 快速模式。"
+            ) from exc
+        if "timed out" in err_s.lower() or "timeout" in err_s.lower():
+            raise RuntimeError(
+                f"模型「{cfg.label}」思考超时（超过 {int(timeout)} 秒未返回完整结果）。"
+                "建议简化单次需求、分步对话，或切换为 DeepSeek Chat。"
+            ) from exc
+        raise RuntimeError(f"模型「{cfg.label}」调用失败：{err_s}") from exc
     usage = getattr(response, "usage", None)
-    p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+    p_tok = int(getattr(response, "prompt_tokens", 0) or 0) if hasattr(response, "prompt_tokens") else int(getattr(usage, "prompt_tokens", 0) or 0)
     c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
     return (response.choices[0].message.content or "").strip(), p_tok, c_tok
 

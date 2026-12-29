@@ -56,6 +56,7 @@ const selectedMaterialId = ref<string>("steel45");
 const promptInput = ref("");
 const lastRawPrompt = ref("");
 const refiningPrompt = ref(false);
+const lastErrorDetail = ref("");
 const codeDraft = ref("");
 const paramValues = ref<Record<string, number | boolean>>({});
 const activeRightTab = ref<"params" | "dfm" | "code" | "versions" | "similar">("params");
@@ -409,10 +410,31 @@ async function onLoadTemplate(tpl: CadTemplateItem) {
   }
 }
 
+function showPersistentError(title: string, err: unknown) {
+  const msg = err instanceof Error ? err.message : String(err || "未知错误");
+  lastErrorDetail.value = `${title}：${msg}`;
+  ElMessage.error({
+    message: lastErrorDetail.value,
+    duration: 8000,
+    showClose: true,
+  });
+}
+
+async function onCopyLastError() {
+  if (!lastErrorDetail.value) return;
+  try {
+    await navigator.clipboard.writeText(lastErrorDetail.value);
+    ElMessage.success("已复制报错信息");
+  } catch {
+    ElMessage.info("请手动选中复制上方报错信息");
+  }
+}
+
 async function onRefinePrompt() {
   const text = promptInput.value.trim();
   if (!text || isBusy.value || refiningPrompt.value) return;
   refiningPrompt.value = true;
+  lastErrorDetail.value = "";
   try {
     const res = await refineCadPrompt(
       text,
@@ -424,7 +446,7 @@ async function onRefinePrompt() {
     const kbNote = res.kb_tags?.length ? `（已补全：${res.kb_tags.slice(0, 2).join("、")}）` : "";
     ElMessage.success(`提示词已润色${kbNote}，可微调后直接发送`);
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : String(err));
+    showPersistentError("AI 润色失败", err);
   } finally {
     refiningPrompt.value = false;
   }
@@ -440,6 +462,7 @@ async function onGenerate() {
   const text = promptInput.value.trim();
   if (!text || isBusy.value || refiningPrompt.value) return;
   lastRawPrompt.value = "";
+  lastErrorDetail.value = "";
   generating.value = true;
   streamStage.value = "kb";
   streamStageText.value = "正在连接建模服务并检索国标知识库...";
@@ -462,14 +485,15 @@ async function onGenerate() {
     promptInput.value = "";
     syncFromSession(res);
     if (res.error) {
+      lastErrorDetail.value = `建模未通过验收：${res.error}`;
       activeRightTab.value = "code";
-      ElMessage.warning("代码未通过编译，请在右侧查看报错并微调");
+      ElMessage.warning({ message: "代码未通过编译或验收，详情已保留在左侧报错栏", duration: 6000, showClose: true });
     } else {
       activeRightTab.value = res.params_schema?.length ? "params" : "dfm";
       ElMessage.success(`建模完成（耗时 ${Math.round(res.build_ms)} ms）`);
     }
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : String(err));
+    showPersistentError("任务执行中断", err);
   } finally {
     generating.value = false;
     streamStageText.value = "";
@@ -895,6 +919,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="lastErrorDetail" class="error-persist-banner" role="alert">
+          <div class="error-persist-banner__head">
+            <span class="error-persist-banner__title">⚠ 上次任务失败原因（不会自动消失）</span>
+            <div class="error-persist-banner__btns">
+              <button type="button" class="err-mini-btn" @click="onCopyLastError">复制</button>
+              <button type="button" class="err-mini-btn" @click="lastErrorDetail = ''">关闭</button>
+            </div>
+          </div>
+          <div class="error-persist-banner__body">{{ lastErrorDetail }}</div>
+        </div>
+
         <div class="chat-composer">
           <el-input
             v-model="promptInput"
@@ -1026,6 +1061,17 @@ onBeforeUnmount(() => {
             />
             <div v-if="conceptJob.error" class="concept-error">{{ conceptJob.error }}</div>
           </div>
+        </div>
+
+        <div v-if="lastErrorDetail" class="error-persist-banner" role="alert">
+          <div class="error-persist-banner__head">
+            <span class="error-persist-banner__title">⚠ 上次任务失败原因（不会自动消失）</span>
+            <div class="error-persist-banner__btns">
+              <button type="button" class="err-mini-btn" @click="onCopyLastError">复制</button>
+              <button type="button" class="err-mini-btn" @click="lastErrorDetail = ''">关闭</button>
+            </div>
+          </div>
+          <div class="error-persist-banner__body">{{ lastErrorDetail }}</div>
         </div>
 
         <div class="chat-composer">
@@ -2353,6 +2399,60 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+
+.error-persist-banner {
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.error-persist-banner__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.error-persist-banner__title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #fca5a5;
+}
+
+.error-persist-banner__btns {
+  display: flex;
+  gap: 6px;
+}
+
+.err-mini-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #fecaca;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.err-mini-btn:hover {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.error-persist-banner__body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #fee2e2;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  user-select: text;
 }
 
 .composer-btn-group {
