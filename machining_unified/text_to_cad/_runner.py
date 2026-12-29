@@ -438,11 +438,15 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                 height = z1 - z0
                 if height < 0.4:
                     continue
-                # 仅检查竖直轴圆柱孔（法向接近 XY 平面）
-                n = face.normal_at()
-                if abs(float(n.Z)) > 0.2:
-                    continue
+                # 仅检查竖直轴圆柱孔（以旋转轴方向 Z 分量判断，防止水平轴轴承孔在 3/9 点法向 Z≈0 时误混入）
                 ax = getattr(face, "axis_of_rotation", None)
+                if ax is not None and getattr(ax, "direction", None) is not None:
+                    if abs(float(ax.direction.Z)) < 0.92:
+                        continue
+                else:
+                    n = face.normal_at()
+                    if abs(float(n.Z)) > 0.2:
+                        continue
                 apos = ax.position if ax is not None else fbb.center()
                 cx = float(apos.X)
                 cy = float(apos.Y)

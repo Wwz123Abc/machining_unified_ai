@@ -2187,13 +2187,19 @@ def test_stadium_slot_exempt_from_partial_broken_holes():
     from machining_unified.text_to_cad.dfm import evaluate_dfm
     from machining_unified.text_to_cad.visual_critic import _format_geometry_audit_for_vlm
 
-    # 1. 复现 6205 轴承座左右 2× 12×22mm 腰形安装槽（Rectangle + 2×Circle 写法）
+    # 1. 复现 6205 轴承座左右 2× 12×22mm 腰形安装槽 + 水平轴 Ø52mm 轴承孔
     pillow_slot_code = (
         "from build123d import *\n"
         "def build(params):\n"
         "    with BuildPart() as p:\n"
         "        Box(140, 44, 16, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
-        "        for cx in (-52.0, 52.0):\n"
+        "        with Locations((0, 0, 16)):\n"
+        "            Box(80, 44, 77, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with BuildSketch(Plane.XZ.offset(-23.0)):\n"
+        "            with Locations((0.0, 55.0)):\n"
+        "                Circle(26.0)\n"
+        "        extrude(amount=46.0, mode=Mode.SUBTRACT)\n"
+        "        for cx in (-56.0, 56.0):\n"
         "            with BuildSketch(Plane.XY.offset(-1.0)):\n"
         "                with Locations((cx, 0.0)):\n"
         "                    Rectangle(10.0, 12.0)\n"
