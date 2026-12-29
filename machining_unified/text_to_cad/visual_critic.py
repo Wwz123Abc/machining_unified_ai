@@ -154,8 +154,9 @@ def _format_geometry_audit_for_vlm(metrics: dict[str, Any]) -> str:
 
 def get_vlm_status() -> dict[str, Any]:
     load_dotenv(PROJECT_ROOT / ".env", override=False)
-    toggle = (os.getenv("T2C_VISUAL_CRITIC") or "").strip().lower()
-    if toggle in ("0", "false", "off", "no"):
+    # 默认关闭 VLM 四视图视觉审图（避免额外耗时及误判打回）；如需开启请在 .env 中显式设置 T2C_VISUAL_CRITIC=1
+    toggle = (os.getenv("T2C_VISUAL_CRITIC") or "0").strip().lower()
+    if toggle not in ("1", "true", "on", "yes"):
         return {"configured": False, "model": None, "base_url": "", "api_key": None}
     dashscope_default = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     if os.getenv("VLM_API_KEY"):
