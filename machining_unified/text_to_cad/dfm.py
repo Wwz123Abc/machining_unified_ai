@@ -183,6 +183,23 @@ def evaluate_dfm(metrics: dict[str, Any], prompt: str | None = None) -> dict[str
             }
         )
 
+    # 4.5 残缺圆柱孔检测（孔位压在槽壁或边缘导致半圆台阶孔，易断钻头/无法密封）
+    partial_holes = list((metrics.get("geometry_audit") or {}).get("partial_holes") or [])
+    if partial_holes:
+        score -= 15
+        p_desc = "；".join(
+            f"Ø{p.get('diameter_mm')}mm @({p['center_xy'][0]},{p['center_xy'][1]}) 完整度 {int(round(float(p.get('completeness') or 0) * 100))}%"
+            for p in partial_holes[:4]
+        )
+        checks.append(
+            {
+                "code": "PARTIAL_BROKEN_HOLES",
+                "level": "warn",
+                "title": f"检测到 {len(partial_holes)} 处被槽壁/边缘切残的非完整圆柱孔",
+                "detail": f"以下孔位与槽壁或外缘冲突，钻削易偏斜断刀且影响密封：{p_desc}。",
+            }
+        )
+
     # 5. CNC 内锐角提醒（由 _runner 统计平面内折角边数量）
     sharp_internal = int(metrics.get("sharp_internal_edges") or 0)
     if sharp_internal > 0:

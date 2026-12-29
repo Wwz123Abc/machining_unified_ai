@@ -29,19 +29,66 @@ logger = logging.getLogger(__name__)
 
 _GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
-_CRITIC_SYSTEM_PROMPT = """你是一位资深的机械 CAD 质量审核工程师。
-你将看到一份由程序自动生成的 3D 机械零件「四视图工程投影图」（主视图、左视图、俯视图、等轴测图），以及用户的原始设计需求与 B-Rep 测量指标。
-请严格对照用户需求审图，重点检查：
-1. 整体轮廓与特征方向是否符合要求（例如 L 型支架是否方向正确、加强筋是否贴合、法兰孔是否均布）；
-2. 是否有明显的特征缺失、孔位错位、比例严重失调或多余悬空块；
-3. 仅返回严格的 JSON 对象（不要包裹 markdown 以外的多余文字）：
+_CRITIC_SYSTEM_PROMPT = """你是一位极其严谨的工业级机械 CAD 质量审核工程师（宁可打回重修，绝不乐观放行错图）。
+你将看到：
+1. 3D 机械零件的「四视图工程投影图」（主视图、左视图、俯视图、等轴测图）；
+2. 用户的原始设计需求；
+3. OpenCASCADE 内核直接从最终 B-Rep/STEP 实体测得的【精确几何实测事实】（包括：按直径统计的完整孔数量表、被切残的非完整圆柱孔清单、各 Z 高度水平面分层面积统计、以及装配体干涉清单）。
+
+请严格把「用户需求」与「四视图 + OCCT 精确几何实测事实」逐项比对，重点拦截以下硬伤：
+1. **孔数与沉孔核对**：若用户明确要求 N 个某规格孔或沉头孔（如 16×M6 过孔配 Ø11 沉孔），但 OCCT 实测孔表中对应直径的孔数量明显不足或沉孔为 0 个，**必须判 approved=false**；
+2. **正反面与结构方向核对**：若用户要求“背面减重格栅/底面凹槽”，但实测 Z=0 背面仅为 1 个纯平面而顶面 Z=max 被大槽切碎，**必须判 approved=false**；
+3. **残缺孔与特征干涉**：若实测存在被槽壁/边缘切残的非完整圆柱孔（partial_holes），或明显轮廓/比例/密封槽缺失错误，**必须判 approved=false**；
+4. 仅返回严格的 JSON 对象（不要包裹 markdown 以外的多余文字）：
 {
   "approved": true 或 false,
   "score": 0 到 100 的整数,
-  "summary": "一句中文审图总结",
-  "issues": ["若不通过，列出具体几何修改建议；通过则为空数组 []"]
+  "summary": "一句简洁精准的中文审图总结",
+  "issues": ["若不通过，列出具体几何修改指令（指出缺什么孔、哪一面挖错、哪个坐标干涉）；通过则为空数组 []"]
 }
 """
+
+
+def _format_geometry_audit_for_vlm(metrics: dict[str, Any]) -> str:
+    """将 OCCT 实测几何事实格式化为紧凑文本，供 VLM 对照用户需求逐项严审。"""
+    lines: list[str] = []
+    audit = metrics.get("geometry_audit") or {}
+
+    hole_summary = audit.get("hole_summary") or []
+    if hole_summary:
+        h_str = "；".join(
+            f"Ø{h['diameter_mm']}mm × {h['count']}个 (Z:{h['z_range'][0]}~{h['z_range'][1]})"
+            for h in hole_summary
+        )
+        lines.append(f"- OCCT 实测完整圆柱孔表：{h_str}")
+    else:
+        lines.append("- OCCT 实测完整圆柱孔表：无完整圆柱孔")
+
+    partial_holes = audit.get("partial_holes") or []
+    if partial_holes:
+        p_str = "；".join(
+            f"Ø{p['diameter_mm']}mm @({p['center_xy'][0]},{p['center_xy'][1]}) 完整度仅{int(round(p['completeness'] * 100))}%"
+            for p in partial_holes[:6]
+        )
+        lines.append(f"- ⚠️ 检测到 {len(partial_holes)} 处被槽壁/边缘切残的非完整圆柱孔：{p_str}")
+
+    z_layers = audit.get("z_face_layers") or []
+    if z_layers:
+        z_str = "；".join(
+            f"Z={z['z_mm']}mm({z['face_count']}面, {z['total_area_mm2']}mm²)"
+            for z in z_layers[:8]
+        )
+        lines.append(f"- 水平面 Z 分层实测：{z_str}")
+
+    interferences = metrics.get("interferences") or []
+    if interferences:
+        c_str = "；".join(
+            f"{c.get('part_a')}↔{c.get('part_b')} 重叠{c.get('volume_mm3')}mm³"
+            for c in interferences[:4]
+        )
+        lines.append(f"- ⚠️ 装配体实体穿模干涉：{c_str}")
+
+    return "\n".join(lines)
 
 
 def get_vlm_status() -> dict[str, Any]:
@@ -100,11 +147,13 @@ def critique_four_view_png(
         b64_img = base64.b64encode(png_path.read_bytes()).decode("ascii")
         client = OpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"], timeout=20.0, max_retries=0)
         bbox = metrics.get("bbox_mm") or {}
+        audit_text = _format_geometry_audit_for_vlm(metrics)
         info_text = (
             f"用户原始需求：{user_prompt}\n"
             f"实测外包尺寸：{bbox.get('x')} × {bbox.get('y')} × {bbox.get('z')} mm，"
-            f"实体数：{metrics.get('solids')}，圆柱孔特征数：{len(metrics.get('holes') or [])}。\n"
-            "请审图并输出 JSON。"
+            f"实体数：{metrics.get('solids')}。\n"
+            f"【OCCT 最终实体实测事实】\n{audit_text}\n"
+            "请结合四视图与上述 OCCT 实测事实严格逐项核对需求，并输出 JSON。"
         )
         resp = client.chat.completions.create(
             model=cfg["model"],

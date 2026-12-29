@@ -1175,3 +1175,48 @@ def test_cut_clearance_eliminates_assembly_clash() -> None:
         assert r.metrics.get("interferences") == []
         dfm = evaluate_dfm(r.metrics, prompt="压扣定位销装配体")
         assert any(c["code"] == "ASSEMBLY_INTERFERENCE_OK" and c["level"] == "pass" for c in dfm["checks"])
+
+
+def test_geometry_audit_facts_detects_holes_z_layers_and_partial_holes() -> None:
+    """回归验证：OCCT 几何审图事实准确聚合孔表、Z 分层，并识别被槽壁切残的非完整圆柱孔与 DFM 告警。"""
+    from machining_unified.text_to_cad.visual_critic import _format_geometry_audit_for_vlm
+
+    # 构造 100x100x20 板：顶面开一条宽 20 深 10 的槽（Y in [20, 40]），
+    # 2 个完整 Ø10 孔在 (0, -25) 和 (25, -25)，以及 1 个压在槽壁 Y=20 边缘的 Ø8 残缺孔
+    code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(100, 100, 20, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with BuildSketch(Plane.XY.offset(21.0)):\n"
+        "            with Locations((0, 30)):\n"
+        "                Rectangle(104, 20)\n"
+        "        extrude(amount=-11.0, mode=Mode.SUBTRACT)\n"
+        "        with BuildSketch(Plane.XY.offset(21.0)):\n"
+        "            with Locations((0, -25), (25, -25)):\n"
+        "                Circle(5.0)\n"
+        "        extrude(amount=-22.0, mode=Mode.SUBTRACT)\n"
+        "        with BuildSketch(Plane.XY.offset(21.0)):\n"
+        "            with Locations((0, 21.0)):\n"
+        "                Circle(4.0)\n"
+        "        extrude(amount=-22.0, mode=Mode.SUBTRACT)\n"
+        "    return p.part\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        r = execute_cad_script(code, Path(tmp) / "audit_plate", use_cache=False, preview_only=True)
+        assert r.ok, r.error
+        audit = r.metrics.get("geometry_audit") or {}
+        hole_summary = audit.get("hole_summary") or []
+        assert any(h["diameter_mm"] == 10.0 and h["count"] == 2 for h in hole_summary), hole_summary
+        z_vals = [z["z_mm"] for z in (audit.get("z_face_layers") or [])]
+        assert 0.0 in z_vals and 10.0 in z_vals and 20.0 in z_vals, z_vals
+        partial = audit.get("partial_holes") or []
+        assert any(abs(p["diameter_mm"] - 8.0) < 0.2 for p in partial), partial
+
+        dfm = evaluate_dfm(r.metrics, prompt="带槽安装板")
+        assert any(c["code"] == "PARTIAL_BROKEN_HOLES" for c in dfm["checks"])
+
+        vlm_text = _format_geometry_audit_for_vlm(r.metrics)
+        assert "Ø10.0mm × 2个" in vlm_text
+        assert "非完整圆柱孔" in vlm_text
+        assert "Z=10.0mm" in vlm_text

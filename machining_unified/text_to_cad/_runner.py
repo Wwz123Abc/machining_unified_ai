@@ -344,6 +344,127 @@ def _detect_assembly_interferences(
     return clashes[:15]
 
 
+def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
+    """基于最终 B-Rep 实体提取结构化几何审图事实：按直径聚合的精确孔表、残缺圆柱孔、正反面 Z 分层。"""
+    facts: dict[str, Any] = {
+        "hole_summary": [],
+        "partial_holes": [],
+        "z_face_layers": [],
+    }
+    try:
+        from collections import defaultdict
+        from build123d import GeomType
+
+        # 1. 水平面 Z 分层统计（判断特征位于正面 Z_max 还是背面 Z_min，以及是否存在沉孔台肩/槽底）
+        z_buckets: dict[float, list[float]] = defaultdict(list)
+        for face in list(shape.faces())[:400]:
+            if face.geom_type != GeomType.PLANE:
+                continue
+            try:
+                n = face.normal_at()
+                if abs(abs(float(n.Z)) - 1.0) > 0.05:
+                    continue
+                z_val = round(float(face.bounding_box().center().Z), 2)
+                area = round(float(getattr(face, "area", 0.0) or 0.0), 1)
+                if area >= 1.0:
+                    z_buckets[z_val].append(area)
+            except Exception:
+                continue
+        for z_val in sorted(z_buckets.keys()):
+            areas = z_buckets[z_val]
+            facts["z_face_layers"].append(
+                {
+                    "z_mm": z_val,
+                    "face_count": len(areas),
+                    "total_area_mm2": round(sum(areas), 1),
+                }
+            )
+        if len(facts["z_face_layers"]) > 12:
+            # 保留最底、最顶及总面积最大的中间层
+            layers = facts["z_face_layers"]
+            middle = sorted(layers[1:-1], key=lambda x: x["total_area_mm2"], reverse=True)[:10]
+            middle.sort(key=lambda x: x["z_mm"])
+            facts["z_face_layers"] = [layers[0], *middle, layers[-1]]
+
+        # 2. 圆柱面盘点：按同轴中心 (x, y) + 直径聚合完整孔，并识别被槽壁/边缘切残的半圆孔
+        # 先按 (x, y, d) 聚合可能被分割的同轴圆柱面
+        cyl_groups: list[dict[str, Any]] = []
+        for face in list(shape.faces())[:400]:
+            if face.geom_type != GeomType.CYLINDER:
+                continue
+            try:
+                r = float(getattr(face, "radius", 0.0) or 0.0)
+                if r <= 0.2:
+                    continue
+                fbb = face.bounding_box()
+                z0, z1 = float(fbb.min.Z), float(fbb.max.Z)
+                height = z1 - z0
+                if height < 0.4:
+                    continue
+                # 仅检查竖直轴圆柱孔（法向接近 XY 平面）
+                n = face.normal_at()
+                if abs(float(n.Z)) > 0.2:
+                    continue
+                cx = float(fbb.center().X)
+                cy = float(fbb.center().Y)
+                area = float(getattr(face, "area", 0.0) or 0.0)
+                d_mm = round(r * 2.0, 2)
+                matched = None
+                for g in cyl_groups:
+                    if (
+                        abs(g["d_mm"] - d_mm) <= 0.15
+                        and math.hypot(g["cx"] - cx, g["cy"] - cy) <= 0.35
+                        and not (z1 < g["z0"] - 0.2 or z0 > g["z1"] + 0.2)
+                    ):
+                        matched = g
+                        break
+                if matched is not None:
+                    matched["area"] += area
+                    matched["z0"] = min(matched["z0"], z0)
+                    matched["z1"] = max(matched["z1"], z1)
+                else:
+                    cyl_groups.append(
+                        {"d_mm": d_mm, "r": r, "cx": cx, "cy": cy, "z0": z0, "z1": z1, "area": area}
+                    )
+            except Exception:
+                continue
+
+        by_diameter: dict[float, list[dict[str, Any]]] = defaultdict(list)
+        partial_holes: list[dict[str, Any]] = []
+        for g in cyl_groups:
+            h = max(g["z1"] - g["z0"], 0.05)
+            full_area = 2.0 * math.pi * g["r"] * h
+            ratio = g["area"] / max(full_area, 1e-6)
+            if ratio >= 0.78:
+                by_diameter[g["d_mm"]].append(g)
+            elif 0.38 <= ratio < 0.78 and h >= 2.0:
+                # 排除 0.25 左右的 90° 四分之一圆角，专门捕获被槽壁/边切残的非完整孔
+                partial_holes.append(
+                    {
+                        "diameter_mm": g["d_mm"],
+                        "center_xy": [round(g["cx"], 1), round(g["cy"], 1)],
+                        "z_range": [round(g["z0"], 1), round(g["z1"], 1)],
+                        "completeness": round(ratio, 2),
+                    }
+                )
+
+        for d_mm in sorted(by_diameter.keys()):
+            items = by_diameter[d_mm]
+            z_min = round(min(it["z0"] for it in items), 1)
+            z_max = round(max(it["z1"] for it in items), 1)
+            facts["hole_summary"].append(
+                {
+                    "diameter_mm": d_mm,
+                    "count": len(items),
+                    "z_range": [z_min, z_max],
+                }
+            )
+        facts["partial_holes"] = partial_holes[:12]
+    except Exception:
+        pass
+    return facts
+
+
 def _tessellate_for_threejs(shape: Any, max_triangles: int = 120000) -> dict[str, Any]:
     """把 build123d Shape 离散化为归一化 Three.js 网格 + B-Rep 特征边线（多实体支持分件爆炸视图）。"""
     bb = shape.bounding_box()
@@ -1206,6 +1327,7 @@ def run_build(request_path: Path, result_path: Path) -> None:
 
         dfm_feats = _extract_dfm_features(shape)
         interferences = _detect_assembly_interferences(shape) if solids > 1 else []
+        geometry_audit = _extract_geometry_audit_facts(shape)
         metrics = {
             "is_valid": is_valid,
             "unit": "MM",
@@ -1229,6 +1351,7 @@ def run_build(request_path: Path, result_path: Path) -> None:
             "sharp_internal_edges": dfm_feats["sharp_internal_edges"],
             "interferences": interferences,
             "interference_count": len(interferences),
+            "geometry_audit": geometry_audit,
             "build123d_version": getattr(build123d, "__version__", "unknown"),
         }
 
