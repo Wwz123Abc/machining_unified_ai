@@ -777,7 +777,7 @@ def verify_metrics_against_spec_detailed(
         if not isinstance(hole_summary, list):
             unverified.append("缺少 OCCT 孔特征实测表，未核验孔数量与孔深")
         else:
-            # 构造可消费的实测孔池（每个实测孔只允许被匹配一次）
+            # 构造可消费的实测孔池（每个实测孔只允许被匹配一次；同时纳入竖直孔 hole_summary 与水平轴圆柱孔）
             pool: list[dict[str, Any]] = []
             for m in hole_summary:
                 if not isinstance(m, dict):
@@ -796,6 +796,49 @@ def verify_metrics_against_spec_detailed(
                         except (TypeError, ValueError):
                             z_span = None
                     pool.append({"diameter_mm": d_mm, "remaining": cnt, "z_span": z_span})
+
+            # 补充水平轴圆柱孔（如沿 X/Y 贯穿的气缸主孔、侧面气口孔），按同轴去重后加入孔池，避免水平孔被误判为 0 个
+            cyls_all_for_holes = audit.get("cylinders_summary") or []
+            horiz_dedup: list[dict[str, Any]] = []
+            for c in cyls_all_for_holes:
+                if not isinstance(c, dict):
+                    continue
+                ax = c.get("axis")
+                ctr = c.get("center")
+                if not (isinstance(ax, list) and len(ax) == 3 and isinstance(ctr, list) and len(ctr) == 3):
+                    continue
+                if abs(float(ax[2])) >= 0.2:
+                    continue
+                try:
+                    d_mm = float(c.get("diameter_mm") or 0.0)
+                    span_mm = float(c.get("span_mm") or 0.0)
+                    area_mm2 = float(c.get("area_mm2") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if d_mm <= 0.5 or span_mm < 1.0:
+                    continue
+                # 过滤掉 90° 倒角圆角面（面积远小于完整圆柱），仅保留半圆以上有效水平孔/轴
+                full_area = 3.14159265 * d_mm * span_mm
+                if area_mm2 < 0.35 * full_area:
+                    continue
+                # 按 (直径, 垂直于轴线的二维中心) 去重，防止一个完整水平孔被拆成上下两半重复计数
+                is_x = abs(float(ax[0])) >= abs(float(ax[1]))
+                p_u = float(ctr[1]) if is_x else float(ctr[0])
+                p_v = float(ctr[2])
+                dup = False
+                for ex in horiz_dedup:
+                    if (
+                        ex["is_x"] == is_x
+                        and abs(ex["diameter_mm"] - d_mm) <= 0.2
+                        and abs(ex["u"] - p_u) <= 0.5
+                        and abs(ex["v"] - p_v) <= 0.5
+                    ):
+                        dup = True
+                        break
+                if not dup:
+                    horiz_dedup.append({"is_x": is_x, "diameter_mm": d_mm, "u": p_u, "v": p_v, "span_mm": span_mm})
+            for hc in horiz_dedup:
+                pool.append({"diameter_mm": hc["diameter_mm"], "remaining": 1, "z_span": hc["span_mm"]})
 
             cb_pool: list[dict[str, Any]] = [dict(x) for x in pool]
             total_expected_holes = 0

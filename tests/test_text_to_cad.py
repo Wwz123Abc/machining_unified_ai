@@ -2012,3 +2012,23 @@ def test_feature_level_bend_relation_and_missing_part_verification() -> None:
         {"parts": ["销杆", "支架", "卡环", "弹簧", "圆片"]},
     )
     assert any("零件数量不足" in x for x in v_parts["issues"]), v_parts
+
+    # 水平轴贯穿孔（沿 X 轴 2× Ø8.0 气缸主孔）不应被竖直孔表漏判
+    horiz_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(50, 40, 14, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        for hy in (-10.0, 10.0):\n"
+        "            with Locations((0, hy, 7.0)):\n"
+        "                Cylinder(radius=4.0, height=54.0, rotation=(0, 90, 0), mode=Mode.SUBTRACT)\n"
+        "    return p.part\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        rh = execute_cad_script(horiz_code, Path(tmp) / "horiz_bores", use_cache=False, preview_only=True)
+        assert rh.ok, rh.error
+        vh = verify_metrics_against_spec_detailed(
+            rh.metrics,
+            {"holes": [{"type": "through", "diameter": 8.0, "count": 2, "source": "drawing_annotation"}]},
+        )
+        assert vh["issues"] == [], vh
