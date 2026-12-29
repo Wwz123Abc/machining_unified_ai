@@ -2032,3 +2032,145 @@ def test_feature_level_bend_relation_and_missing_part_verification() -> None:
             {"holes": [{"type": "through", "diameter": 8.0, "count": 2, "source": "drawing_annotation"}]},
         )
         assert vh["issues"] == [], vh
+
+
+def test_audit_p1_null_response_guard_and_side_xy_verification(monkeypatch):
+    """回归：
+    1) 上游 OpenAI 兼容网关返回 response=None 或 choices=[] 时，generator / drawing_vision / visual_critic
+       必须抛出清晰 RuntimeError 或安全降级，绝不触发 AttributeError。
+    2) OCCT 实测支持显式孔位 XY 坐标核验（自动兼容中心原点与左下角原点）及正反面沉孔方向核验。
+    """
+    from types import SimpleNamespace
+    import tempfile
+    from pathlib import Path
+    from PIL import Image
+    import io
+
+    from machining_unified.text_to_cad import generator, drawing_vision, visual_critic
+    from machining_unified.text_to_cad.sandbox import execute_cad_script
+
+    class _EmptyCompletions:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def create(self, **kwargs):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, payload):
+            self.chat = SimpleNamespace(completions=_EmptyCompletions(payload))
+
+    # 1a. generator._invoke_chat 遇到 None 或空 choices
+    fake_cfg = generator.ModelConfig(
+        id="mock-model",
+        label="Mock 模型",
+        provider="mock",
+        model="mock-model",
+        api_key="sk-test",
+        base_url="http://127.0.0.1:9999/v1",
+        is_reasoning=False,
+        description="mock",
+    )
+    for bad_resp in (None, SimpleNamespace(choices=[])):
+        monkeypatch.setattr(generator, "OpenAI", lambda **kwargs: _FakeClient(bad_resp))
+        try:
+            generator._invoke_chat(
+                fake_cfg,
+                messages=[{"role": "user", "content": "hi"}],
+                temperature=0.0,
+            )
+            assert False, "应抛出 RuntimeError"
+        except RuntimeError as exc:
+            assert "空响应" in str(exc), str(exc)
+
+    # 1b. drawing_vision.extract_spec_from_drawings 遇到 None 响应（应给出清晰错误而非 AttributeError）
+    with tempfile.TemporaryDirectory() as tmp:
+        p_ref = Path(tmp) / "test.png"
+        Image.new("RGB", (64, 64), (255, 255, 255)).save(p_ref, format="PNG")
+        monkeypatch.setattr(drawing_vision, "get_drawing_vlm_chain", lambda: [{
+            "provider": "mock", "model": "mock-vlm",
+            "api_key": "sk-test", "base_url": "http://127.0.0.1:9999/v1", "timeout": 10.0,
+        }])
+        monkeypatch.setattr(drawing_vision, "OpenAI", lambda **kwargs: _FakeClient(None))
+        try:
+            drawing_vision.extract_spec_from_drawings(
+                [{"image_id": "img-1", "path": str(p_ref), "filename": "test.png"}],
+                user_text="测试",
+            )
+            assert False, "应抛出 RuntimeError"
+        except RuntimeError as exc:
+            assert "空响应" in str(exc), str(exc)
+
+        # 1c. visual_critic.critique_four_view_png 遇到空 choices（应安全降级放行而非 AttributeError）
+        monkeypatch.setattr(visual_critic, "get_vlm_status", lambda: {
+            "configured": True, "model": "mock-vlm",
+            "api_key": "sk-test", "base_url": "http://127.0.0.1:9999/v1",
+        })
+        monkeypatch.setattr(visual_critic, "OpenAI", lambda **kwargs: _FakeClient(SimpleNamespace(choices=[])))
+        vc = visual_critic.critique_four_view_png(
+            p_ref,
+            "100x80x10板",
+            {"bbox_mm": {"x": 100, "y": 80, "z": 10}, "solids": 1},
+        )
+        assert vc["approved"] is True and vc["score"] is None
+        assert "空响应" in (vc.get("summary") or ""), vc
+
+    # 2. OCCT 实测：正反面沉孔方向 + 显式孔位 XY 坐标核验
+    cb_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Box(100, 80, 10, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with Locations((-30, -20, 10), (30, -20, 10), (-30, 20, 10), (30, 20, 10)):\n"
+        "            CounterBoreHole(radius=2.25, counter_bore_radius=4.25, counter_bore_depth=6.0, depth=12.0)\n"
+        "    return p.part\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        res = execute_cad_script(cb_code, Path(tmp) / "cb_top", use_cache=False, preview_only=True)
+        assert res.ok, res.error
+
+        # 2a. 要求反面(bottom)沉孔，但实际挖在顶面(top) -> 必须拦截
+        v_wrong_side = drawing_vision.verify_metrics_against_spec_detailed(
+            res.metrics,
+            {"holes": [{
+                "type": "counterbore", "diameter": 4.5, "counterbore_diameter": 8.5,
+                "count": 4, "side": "bottom", "source": "drawing_annotation",
+            }]},
+        )
+        assert any("反面沉孔方向错误" in x for x in v_wrong_side["issues"]), v_wrong_side
+
+        # 2b. 顶面沉孔 + 中心原点精确坐标 -> 通过
+        v_ok_center = drawing_vision.verify_metrics_against_spec_detailed(
+            res.metrics,
+            {"holes": [{
+                "type": "counterbore", "diameter": 4.5, "counterbore_diameter": 8.5,
+                "count": 4, "side": "top",
+                "positions": [[-30, -20], [30, -20], [-30, 20], [30, 20]],
+                "source": "drawing_annotation",
+            }]},
+        )
+        assert v_ok_center["issues"] == [], v_ok_center
+
+        # 2c. 顶面沉孔 + 左下角原点精确坐标 -> 自动平移兼容并通过
+        v_ok_corner = drawing_vision.verify_metrics_against_spec_detailed(
+            res.metrics,
+            {"holes": [{
+                "type": "counterbore", "diameter": 4.5, "counterbore_diameter": 8.5,
+                "count": 4, "side": "top",
+                "positions": [[20, 20], [80, 20], [20, 60], [80, 60]],
+                "source": "drawing_annotation",
+            }]},
+        )
+        assert v_ok_corner["issues"] == [], v_ok_corner
+
+        # 2d. 孔位坐标错位 -> 必须拦截
+        v_bad_xy = drawing_vision.verify_metrics_against_spec_detailed(
+            res.metrics,
+            {"holes": [{
+                "type": "counterbore", "diameter": 4.5, "counterbore_diameter": 8.5,
+                "count": 4, "side": "top",
+                "positions": [[-10, -20], [30, -20], [-30, 20], [30, 20]],
+                "source": "drawing_annotation",
+            }]},
+        )
+        assert any("孔位坐标偏差" in x for x in v_bad_xy["issues"]), v_bad_xy

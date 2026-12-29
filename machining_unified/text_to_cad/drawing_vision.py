@@ -536,7 +536,10 @@ def extract_spec_from_drawings(
                     {"role": "user", "content": content_blocks},
                 ],
             )
-            raw = (resp.choices[0].message.content or "").strip()
+            choices = getattr(resp, "choices", None) or []
+            if not choices or getattr(choices[0], "message", None) is None:
+                raise RuntimeError(f"识图模型 {cfg['model']} 返回了空响应（choices 为空）")
+            raw = (choices[0].message.content or "").strip()
             match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
             parsed = json.loads(match.group(0) if match else raw)
             spec_prompt = _clean_spec_prompt(str(parsed.get("spec_prompt") or ""))
@@ -791,12 +794,24 @@ def verify_metrics_against_spec_detailed(
                 if d_mm > 0 and cnt > 0:
                     z_rng = m.get("z_range")
                     z_span: float | None = None
+                    z_bounds: tuple[float, float] | None = None
                     if isinstance(z_rng, (list, tuple)) and len(z_rng) == 2:
                         try:
-                            z_span = abs(float(z_rng[1]) - float(z_rng[0]))
+                            zb0, zb1 = float(z_rng[0]), float(z_rng[1])
+                            z_bounds = (zb0, zb1)
+                            z_span = abs(zb1 - zb0)
                         except (TypeError, ValueError):
                             z_span = None
-                    pool.append({"diameter_mm": d_mm, "remaining": cnt, "z_span": z_span})
+                    centers_xy = m.get("centers_xy") if isinstance(m.get("centers_xy"), list) else []
+                    pool.append(
+                        {
+                            "diameter_mm": d_mm,
+                            "remaining": cnt,
+                            "z_span": z_span,
+                            "z_bounds": z_bounds,
+                            "centers_xy": centers_xy,
+                        }
+                    )
 
             # 补充水平轴圆柱孔（如沿 X/Y 贯穿的气缸主孔、侧面气口孔），按同轴去重后加入孔池，避免水平孔被误判为 0 个
             cyls_all_for_holes = audit.get("cylinders_summary") or []
@@ -845,20 +860,27 @@ def verify_metrics_against_spec_detailed(
             total_expected_holes = 0
             m_z_full = float(measured_bbox.get("z") or 0.0) if measured_bbox.get("z") is not None else 0.0
 
-            def _consume(buckets: list[dict[str, Any]], dia: float, need: int) -> tuple[int, list[float]]:
+            def _consume(buckets: list[dict[str, Any]], dia: float, need: int) -> tuple[int, list[float], list[tuple[float, float]], list[list[float]]]:
                 got = 0
                 spans: list[float] = []
+                bounds_list: list[tuple[float, float]] = []
+                centers_list: list[list[float]] = []
                 # 按直径最接近顺序消费
                 for b in sorted(buckets, key=lambda x: abs(x["diameter_mm"] - dia)):
                     if abs(b["diameter_mm"] - dia) <= 0.4 and b["remaining"] > 0:
                         take = min(need - got, b["remaining"])
                         b["remaining"] -= take
                         got += take
-                        if b["z_span"] is not None:
+                        if b.get("z_span") is not None:
                             spans.append(b["z_span"])
+                        if b.get("z_bounds") is not None:
+                            bounds_list.append(b["z_bounds"])
+                        for cxy in (b.get("centers_xy") or []):
+                            if isinstance(cxy, (list, tuple)) and len(cxy) == 2:
+                                centers_list.append([float(cxy[0]), float(cxy[1])])
                         if got >= need:
                             break
-                return got, spans
+                return got, spans, bounds_list, centers_list
 
             for idx, h in enumerate(target_holes, start=1):
                 if not isinstance(h, dict):
@@ -874,13 +896,48 @@ def verify_metrics_against_spec_detailed(
                 if t_dia <= 0 or t_cnt <= 0:
                     continue
                 total_expected_holes += t_cnt
-                matched_cnt, spans = _consume(pool, t_dia, t_cnt)
+                matched_cnt, spans, _, matched_centers = _consume(pool, t_dia, t_cnt)
                 if matched_cnt < t_cnt:
                     issues.append(
                         f"孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{t_dia:g}mm 孔，但剩余可用 OCCT 实测匹配孔仅 {matched_cnt} 个，请补全对应孔位与孔径。"
                     )
                 else:
                     passed.append(f"孔组 #{idx}（{t_cnt}× Ø{t_dia:g}mm）数量符合")
+                    # 显式孔位 XY 坐标核验（自动兼容中心原点与左下角原点，拦截错位/误镜像）
+                    exp_pos = h.get("positions")
+                    if (
+                        isinstance(exp_pos, list)
+                        and len(exp_pos) == t_cnt
+                        and 1 <= len(exp_pos) <= 24
+                        and len(matched_centers) >= t_cnt
+                    ):
+                        try:
+                            exp_pts = [(float(pt[0]), float(pt[1])) for pt in exp_pos if isinstance(pt, (list, tuple)) and len(pt) == 2]
+                            if len(exp_pts) == t_cnt:
+                                m_x_full = float(measured_bbox.get("x") or 0.0)
+                                m_y_full = float(measured_bbox.get("y") or 0.0)
+                                candidate_shifts = [(0.0, 0.0)]
+                                if m_x_full > 0 and m_y_full > 0:
+                                    candidate_shifts.extend([
+                                        (-m_x_full / 2.0, -m_y_full / 2.0),
+                                        (m_x_full / 2.0, m_y_full / 2.0),
+                                    ])
+                                best_unmatched = t_cnt
+                                for sx, sy in candidate_shifts:
+                                    unmatched = 0
+                                    for ex, ey in exp_pts:
+                                        tx, ty = ex + sx, ey + sy
+                                        if not any(((mx - tx) ** 2 + (my - ty) ** 2) ** 0.5 <= 1.2 for mx, my in matched_centers):
+                                            unmatched += 1
+                                    best_unmatched = min(best_unmatched, unmatched)
+                                    if best_unmatched == 0:
+                                        break
+                                if best_unmatched > 0:
+                                    issues.append(
+                                        f"孔位坐标偏差（第 {idx} 组 Ø{t_dia:g}mm）：有 {best_unmatched}/{t_cnt} 个孔未命中图纸指定 XY 坐标，请按精确坐标表修正孔位（切勿擅自对称镜像）。"
+                                    )
+                        except (TypeError, ValueError):
+                            pass
                     # 盲孔深度核验
                     htype = str(h.get("type") or "").strip().lower()
                     t_depth_raw = h.get("depth")
@@ -912,11 +969,24 @@ def verify_metrics_against_spec_detailed(
                             f"孔组 #{idx} 识别到异常偏大沉孔 Ø{cb_dia:g}mm（远超通孔 Ø{t_dia:g}mm 的 2.6 倍，疑似将孔深符号 ⤓ 误识别为沉孔），已跳过硬拦截"
                         )
                     elif cb_dia > t_dia:
-                        cb_cnt, _ = _consume(cb_pool, cb_dia, t_cnt)
+                        cb_cnt, _, cb_bounds, _ = _consume(cb_pool, cb_dia, t_cnt)
                         if cb_cnt < t_cnt:
                             issues.append(
                                 f"沉孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{cb_dia:g}mm 沉孔，但剩余可用 OCCT 实测匹配沉孔仅 {cb_cnt} 个，请补齐沉孔特征。"
                             )
+                        else:
+                            # 正反面沉孔方向核验（防止图纸“反面沉孔”被挖到顶面 Z=T）
+                            side_raw = str(h.get("side") or "").strip().lower()
+                            if side_raw in ("bottom", "back", "反面", "底面") and cb_bounds and m_z_full > 0:
+                                if all(b0 > 0.8 and b1 >= m_z_full - 0.8 for b0, b1 in cb_bounds):
+                                    issues.append(
+                                        f"反面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从底面(Z=0)向上加工反面沉孔，但 OCCT 实测沉孔位于顶面(Z={m_z_full:g}mm)，请改用 Cylinder 从 Z=-1 向上切除。"
+                                    )
+                            elif side_raw in ("top", "front", "正面", "顶面") and cb_bounds and m_z_full > 0:
+                                if all(b0 <= 0.8 and b1 < m_z_full - 0.8 for b0, b1 in cb_bounds):
+                                    issues.append(
+                                        f"正面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从顶面(Z={m_z_full:g}mm)向下加工正面沉孔，但 OCCT 实测沉孔位于底面(Z=0)，请修正加工面。"
+                                    )
 
             if extracted_dims.get("complete_hole_table") is True:
                 leftover = sum(b["remaining"] for b in pool)

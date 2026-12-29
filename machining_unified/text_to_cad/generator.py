@@ -397,10 +397,13 @@ def _invoke_chat(
                 "建议简化单次需求、分步对话，或切换为 DeepSeek Chat。"
             ) from exc
         raise RuntimeError(f"模型「{cfg.label}」调用失败：{err_s}") from exc
+    choices = getattr(response, "choices", None) or []
+    if not choices or getattr(choices[0], "message", None) is None:
+        raise RuntimeError(f"模型「{cfg.label}」返回了空响应（choices 为空），请重试或切换其他已配置模型。")
     usage = getattr(response, "usage", None)
     p_tok = int(getattr(response, "prompt_tokens", 0) or 0) if hasattr(response, "prompt_tokens") else int(getattr(usage, "prompt_tokens", 0) or 0)
     c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-    return (response.choices[0].message.content or "").strip(), p_tok, c_tok
+    return (choices[0].message.content or "").strip(), p_tok, c_tok
 
 
 def generate_cad_code(

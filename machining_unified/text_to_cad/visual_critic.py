@@ -189,7 +189,10 @@ def critique_four_view_png(
                 {"role": "user", "content": user_content},
             ],
         )
-        raw = (resp.choices[0].message.content or "").strip()
+        choices = getattr(resp, "choices", None) or []
+        if not choices or getattr(choices[0], "message", None) is None:
+            raise RuntimeError("视觉审图模型返回了空响应（choices 为空）")
+        raw = (choices[0].message.content or "").strip()
         m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
         parsed = json.loads(m.group(0) if m else raw)
         return {

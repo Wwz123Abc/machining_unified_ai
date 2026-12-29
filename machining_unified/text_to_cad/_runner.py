@@ -464,6 +464,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     "diameter_mm": d_mm,
                     "count": len(items),
                     "z_range": [z_min, z_max],
+                    "centers_xy": [[round(it["cx"], 2), round(it["cy"], 2)] for it in items[:32]],
                 }
             )
         facts["partial_holes"] = partial_holes[:12]

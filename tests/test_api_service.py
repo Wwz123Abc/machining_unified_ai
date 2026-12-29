@@ -55,6 +55,24 @@ LOAD_TEST_QUERIES = [
 
 _failures: list[str] = []
 
+try:
+    import pytest as _pytest  # noqa: E402
+except ImportError:
+    _pytest = None
+
+if _pytest is not None:
+    @_pytest.fixture(scope="module", autouse=True)
+    def _skip_if_standalone_server_not_running():
+        """pytest 直接收集本文件时不会自动拉起 4-worker 子进程；若 8123 端口未运行则优雅跳过。
+        独立端到端压测请运行：python tests/test_api_service.py
+        """
+        try:
+            resp = httpx.get(f"{BASE}/healthz", timeout=1.5)
+            if resp.status_code not in (200, 503):
+                _pytest.skip(f"O5 独立服务未就绪（HTTP {resp.status_code}），跳过；请运行 python tests/test_api_service.py")
+        except httpx.TransportError:
+            _pytest.skip("O5 独立服务（127.0.0.1:8123）未启动，跳过；完整压测请运行 python tests/test_api_service.py")
+
 
 def check(label: str, condition: bool, detail: str = "") -> bool:
     print(f"  [{'PASS' if condition else 'FAIL'}] {label}" + (f"  {detail}" if detail else ""))
