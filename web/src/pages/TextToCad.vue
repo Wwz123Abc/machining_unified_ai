@@ -739,6 +739,11 @@ async function onGenerate() {
         if (ev.message) {
           streamStageText.value = ev.message;
         }
+        nextTick(() => {
+          if (chatScrollEl.value) {
+            chatScrollEl.value.scrollTop = chatScrollEl.value.scrollHeight;
+          }
+        });
       },
       hasDrawings
         ? { referenceImageIds: refIds, extractedDims: reusableDims }
@@ -2306,6 +2311,7 @@ onBeforeUnmount(() => {
 
 .stream-card {
   position: relative;
+  flex-shrink: 0;
   overflow: hidden;
   border-radius: 10px;
   padding: 11px 12px 13px;
@@ -2699,6 +2705,7 @@ onBeforeUnmount(() => {
 }
 
 .chat-bubble {
+  flex-shrink: 0;
   padding: 10px 12px;
   border-radius: 8px;
   font-size: 13px;
