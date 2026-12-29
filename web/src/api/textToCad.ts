@@ -321,16 +321,31 @@ export function triggerSessionCleanup(): Promise<{ removed: number; remaining: n
   });
 }
 
+export interface SkippedPdfPageInfo {
+  filename: string;
+  total_pages: number;
+  included_pages: number[];
+  skipped_pages: number[];
+  reason: string;
+}
+
+export interface UploadDrawingsResponse {
+  images: UploadedDrawingItem[];
+  count: number;
+  skipped_pages?: SkippedPdfPageInfo[];
+  skipped_files?: string[];
+}
+
 export async function uploadDrawingFiles(
   files: File[],
   existingCount = 0,
-): Promise<{ images: UploadedDrawingItem[]; count: number }> {
+): Promise<UploadDrawingsResponse> {
   const form = new FormData();
   for (const file of files) {
     form.append("files", file, file.name);
   }
   form.append("existing_count", String(existingCount));
-  return requestJson<{ images: UploadedDrawingItem[]; count: number }>("/api/text-to-cad/upload-drawings", {
+  return requestJson<UploadDrawingsResponse>("/api/text-to-cad/upload-drawings", {
     method: "POST",
     body: form,
   });

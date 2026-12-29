@@ -207,12 +207,12 @@ def _import_pymupdf() -> Any:
             raise ValueError("当前环境未安装 PDF 解析依赖 pymupdf，请改传 PNG/JPG/WebP 工程图图片") from exc
 
 
-def normalize_uploaded_drawings(
+def normalize_uploaded_drawings_with_report(
     files: list[tuple[str, bytes]],
     *,
     existing_count: int = 0,
-) -> list[dict[str, Any]]:
-    """校验并标准化上传的图片/PDF 文件（合计最多 4 张参考图），落盘并返回轻量元数据与缩略图。"""
+) -> dict[str, Any]:
+    """校验并标准化上传的图片/PDF 文件（合计最多 4 张参考图），返回落盘列表与被截断/跳过的页码报告。"""
     if not files:
         raise ValueError("请至少选择一张工程图或一份 PDF 文件")
     remaining = MAX_DRAWING_IMAGES - max(0, int(existing_count))
@@ -220,10 +220,14 @@ def normalize_uploaded_drawings(
         raise ValueError(f"单次最多上传 {MAX_DRAWING_IMAGES} 张工程图，请先移除部分参考图")
 
     items: list[dict[str, Any]] = []
+    skipped_pages: list[dict[str, Any]] = []
+    skipped_files: list[str] = []
+
     for raw_name, data in files:
-        if len(items) >= remaining:
-            break
         filename = Path(raw_name or "drawing.png").name[:120] or "drawing.png"
+        if len(items) >= remaining:
+            skipped_files.append(filename)
+            continue
         if not data:
             raise ValueError(f"文件「{filename}」内容为空")
         if len(data) > MAX_UPLOAD_FILE_BYTES:
@@ -238,9 +242,11 @@ def normalize_uploaded_drawings(
             except Exception as exc:
                 raise ValueError(f"PDF 文件「{filename}」解析失败或已损坏：{exc}") from exc
             try:
-                if len(doc) == 0:
+                total_pages = len(doc)
+                if total_pages == 0:
                     raise ValueError(f"PDF 文件「{filename}」不包含有效页面")
-                max_pages = min(len(doc), remaining - len(items), MAX_PDF_PAGES)
+                max_pages = min(total_pages, remaining - len(items), MAX_PDF_PAGES)
+                included_pages: list[int] = []
                 for page_idx in range(max_pages):
                     page = doc.load_page(page_idx)
                     vec_text = ""
@@ -251,23 +257,38 @@ def normalize_uploaded_drawings(
                     rect = page.rect
                     base_w = max(1.0, float(rect.width))
                     base_h = max(1.0, float(rect.height))
-                    zoom = 200.0 / 72.0
-                    # 同时约束长边与总像素峰值，防止超大图幅图纸耗尽内存
+                    target_zoom = 200.0 / 72.0
+                    # 严格按长边和总像素峰值双重限幅（无 0.5 下限），并在渲染前校核取整后的像素尺寸
                     max_edge_zoom = HIGHRES_LONG_EDGE / max(base_w, base_h)
                     max_area_zoom = (MAX_PDF_RENDER_PIXELS / (base_w * base_h)) ** 0.5
-                    zoom = max(0.5, min(zoom, max_edge_zoom, max_area_zoom))
+                    zoom = min(target_zoom, max_edge_zoom, max_area_zoom)
+                    zoom = max(1.0 / max(base_w, base_h), zoom)
+                    if int(round(base_w * zoom)) > HIGHRES_LONG_EDGE or int(round(base_h * zoom)) > HIGHRES_LONG_EDGE:
+                        zoom = (HIGHRES_LONG_EDGE - 1) / max(base_w, base_h)
                     mat = pymupdf.Matrix(zoom, zoom)
                     pix = page.get_pixmap(matrix=mat, alpha=False)
                     img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                    page_label = f"{Path(filename).stem}_p{page_idx + 1}.png"
+                    page_num = page_idx + 1
+                    included_pages.append(page_num)
+                    page_label = f"{Path(filename).stem}_p{page_num}.png"
                     items.append(
                         _save_normalized_image(
                             img,
                             filename=page_label,
                             source_type="pdf_page",
-                            page_number=page_idx + 1,
+                            page_number=page_num,
                             vector_text=vec_text,
                         )
+                    )
+                if total_pages > max_pages:
+                    skipped_pages.append(
+                        {
+                            "filename": filename,
+                            "total_pages": total_pages,
+                            "included_pages": included_pages,
+                            "skipped_pages": list(range(max_pages + 1, total_pages + 1)),
+                            "reason": f"超出单次最多 {MAX_DRAWING_IMAGES} 张工程图上限，已截取前 {max_pages} 页",
+                        }
                     )
             finally:
                 doc.close()
@@ -289,7 +310,21 @@ def normalize_uploaded_drawings(
 
     if not items:
         raise ValueError("未能解析出任何有效工程图，请检查文件格式")
-    return items
+    return {
+        "images": items,
+        "count": len(items),
+        "skipped_pages": skipped_pages,
+        "skipped_files": skipped_files,
+    }
+
+
+def normalize_uploaded_drawings(
+    files: list[tuple[str, bytes]],
+    *,
+    existing_count: int = 0,
+) -> list[dict[str, Any]]:
+    """兼容接口：返回标准化落盘后的参考图元数据列表。"""
+    return normalize_uploaded_drawings_with_report(files, existing_count=existing_count)["images"]
 
 
 def load_uploaded_drawings(image_ids: list[str]) -> list[dict[str, Any]]:
@@ -512,12 +547,83 @@ def extract_spec_from_drawings(
 
 
 def _is_high_confidence(entry: Any) -> bool:
+    """仅当明确标注了高置信度来源且非待确认项时才启用硬性核验；缺失 source 默认视为待确认。"""
     if not isinstance(entry, dict):
         return False
     if entry.get("requires_confirmation") is True:
         return False
-    src = str(entry.get("source") or "drawing_annotation").strip().lower()
+    src = str(entry.get("source") or "").strip().lower()
     return src in _HIGH_CONFIDENCE_SOURCES
+
+
+def reconcile_extracted_dims_with_text(
+    base_dims: dict[str, Any] | None,
+    followup_text: str,
+) -> dict[str, Any] | None:
+    """将用户后续文字修改指令同步到已有结构化规格中，防止旧尺寸与新需求冲突。
+
+    规则：
+    - 识别明确的长/宽/高/厚/外包三元组修改（如“总高改为 14mm”、“改为 60×30×14mm”），直接更新对应字段并标记 `user_override`；
+    - 若文本包含非数值式大幅改动（如“删除孔”、“改大”、“重画”、“去掉沉孔”），将受影响字段降级为待确认，避免过期约束误拦截正确模型。
+    """
+    if not isinstance(base_dims, dict) or not base_dims:
+        return None
+    text = (followup_text or "").strip()
+    if not text:
+        return json.loads(json.dumps(base_dims))
+
+    dims: dict[str, Any] = json.loads(json.dumps(base_dims))
+    bbox = dims.get("bounding_box") if isinstance(dims.get("bounding_box"), dict) else {}
+    bbox_updated = False
+
+    # 1. 匹配外包三元组覆盖（如 “外包改为 60×30×14mm” / “尺寸改成 60x30x14”）
+    triplet = re.search(
+        r"(?:改为|改成|调整为|变为|设为|尺寸[为是:]?)\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)",
+        text,
+    )
+    if triplet:
+        bbox["length"] = float(triplet.group(1))
+        bbox["width"] = float(triplet.group(2))
+        bbox["height"] = float(triplet.group(3))
+        bbox["source"] = "user_override"
+        bbox["requires_confirmation"] = False
+        bbox_updated = True
+    else:
+        axis_patterns = (
+            ("height", r"(?:总高|高度|总厚|厚度|Z向高|Z高度)[^0-9\n]{0,8}?(?:改为|改成|调整为|变成|变为|设为|增加到|增大到|加高到|减小到|降到|到|为)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?"),
+            ("length", r"(?:总长|长度|X向长|X长度)[^0-9\n]{0,8}?(?:改为|改成|调整为|变成|变为|设为|增加到|增大到|拉长到|减小到|缩短到|到|为)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?"),
+            ("width", r"(?:总宽|宽度|Y向宽|Y宽度)[^0-9\n]{0,8}?(?:改为|改成|调整为|变成|变为|设为|增加到|增大到|加宽到|减小到|窄到|到|为)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?"),
+        )
+        for field, pat in axis_patterns:
+            m = re.search(pat, text, flags=re.IGNORECASE)
+            if m:
+                bbox[field] = float(m.group(1))
+                bbox["source"] = "user_override"
+                bbox["requires_confirmation"] = False
+                bbox_updated = True
+
+    if bbox_updated:
+        dims["bounding_box"] = bbox
+    elif re.search(r"(?:重画|重新设计|缩放|放大|缩小|加厚|减薄|加高|降低|拉长|缩短|加宽)", text):
+        if isinstance(dims.get("bounding_box"), dict):
+            dims["bounding_box"]["requires_confirmation"] = True
+
+    # 2. 若用户对孔/沉孔/平台发出修改指令，降级旧的孔/平台约束避免用旧图硬拦新修改
+    if re.search(r"(?:孔|沉孔|盲孔|通孔|螺纹)[^。\n]{0,12}(?:改|增|加|减|删|去掉|取消|调整|移动|挪)", text) or re.search(
+        r"(?:删|去掉|取消|改|调整|增加|减少)[^。\n]{0,10}(?:孔|沉孔|盲孔|通孔)", text
+    ):
+        for h in dims.get("holes") or []:
+            if isinstance(h, dict):
+                h["requires_confirmation"] = True
+
+    if re.search(r"(?:平台|台阶|凹槽|槽深)[^。\n]{0,12}(?:改|增|加|减|删|去掉|调整)", text) or re.search(
+        r"(?:改|调整|加高|降低)[^。\n]{0,10}(?:平台|台阶)", text
+    ):
+        for p in dims.get("platform_heights") or []:
+            if isinstance(p, dict):
+                p["requires_confirmation"] = True
+
+    return dims
 
 
 def format_extracted_dims_for_prompt(extracted_dims: dict[str, Any] | None) -> str:
@@ -579,83 +685,223 @@ def format_extracted_dims_for_prompt(extracted_dims: dict[str, Any] | None) -> s
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+def verify_metrics_against_spec_detailed(
+    metrics: dict[str, Any],
+    extracted_dims: dict[str, Any] | None,
+) -> dict[str, list[str]]:
+    """用 OCCT 实测几何指标对图纸高置信度目标做确定性核验，明确区分 passed / issues / unverified。"""
+    passed: list[str] = []
+    issues: list[str] = []
+    unverified: list[str] = []
+
+    if not isinstance(extracted_dims, dict) or not extracted_dims:
+        return {"passed": passed, "issues": issues, "unverified": unverified}
+
+    measured_bbox = metrics.get("bbox_mm") or {}
+    datum = extracted_dims.get("datum") or {}
+    up_axis = str(datum.get("up_axis") or "Z").upper()
+
+    # 1. 外包尺寸（支持三向完整核验、单轴高度独立核验、以及显式 tolerance_mm）
+    target_bbox = extracted_dims.get("bounding_box")
+    if isinstance(target_bbox, dict):
+        if not _is_high_confidence(target_bbox):
+            unverified.append("外包尺寸未标记高置信度来源（待确认），未执行硬性拦截")
+        else:
+            explicit_tol: float | None = None
+            if target_bbox.get("tolerance_mm") is not None:
+                try:
+                    explicit_tol = max(0.05, float(target_bbox["tolerance_mm"]))
+                except (TypeError, ValueError):
+                    explicit_tol = None
+
+            def _tol_for(val: float) -> float:
+                if explicit_tol is not None:
+                    return explicit_tol
+                return max(0.8, 0.02 * abs(val))
+
+            try:
+                t_l = float(target_bbox["length"]) if target_bbox.get("length") is not None else None
+                t_w = float(target_bbox["width"]) if target_bbox.get("width") is not None else None
+                t_h = float(target_bbox["height"]) if target_bbox.get("height") is not None else None
+                m_x = float(measured_bbox["x"]) if measured_bbox.get("x") is not None else None
+                m_y = float(measured_bbox["y"]) if measured_bbox.get("y") is not None else None
+                m_z = float(measured_bbox["z"]) if measured_bbox.get("z") is not None else None
+
+                if None not in (t_l, t_w, t_h, m_x, m_y, m_z) and t_l > 0 and t_w > 0 and t_h > 0:
+                    t_sorted = sorted([t_l, t_w, t_h])
+                    m_sorted = sorted([m_x, m_y, m_z])
+                    diffs = [abs(a - b) for a, b in zip(t_sorted, m_sorted)]
+                    tols = [_tol_for(t) for t in t_sorted]
+                    if any(d > tol for d, tol in zip(diffs, tols)):
+                        issues.append(
+                            f"外包尺寸与图纸标注不符：要求 {t_l:g}×{t_w:g}×{t_h:g} mm，"
+                            f"OCCT 实测为 {m_x:g}×{m_y:g}×{m_z:g} mm，请按目标外包尺寸修正。"
+                        )
+                    elif up_axis == "Z" and abs(m_z - t_h) > _tol_for(t_h):
+                        issues.append(
+                            f"零件 Z 向总高度与要求不符：目标高度 {t_h:g} mm，实测 Z={m_z:g} mm，请核对摆放方向或拉伸高度。"
+                        )
+                    else:
+                        passed.append(f"外包尺寸符合（实测 {m_x:g}×{m_y:g}×{m_z:g} mm）")
+                elif t_h is not None and t_h > 0 and up_axis == "Z" and m_z is not None:
+                    # 局部尺寸（仅指定高度且已知高度轴 Z）独立核验
+                    if abs(m_z - t_h) > _tol_for(t_h):
+                        issues.append(
+                            f"零件 Z 向总高度与要求不符：目标高度 {t_h:g} mm，实测 Z={m_z:g} mm，请修正高度。"
+                        )
+                    else:
+                        passed.append(f"Z 向高度符合（实测 {m_z:g} mm）")
+                else:
+                    unverified.append("外包尺寸缺少完整三向目标或实测数据，未核验")
+            except (TypeError, ValueError):
+                unverified.append("外包尺寸数值格式异常，未核验")
+
+    # 2. 孔特征核验（按组非重复消费实测孔，防止多组同径孔重复计数；支持盲孔深度与完整孔表多孔核验）
+    audit = metrics.get("geometry_audit") or {}
+    hole_summary = audit.get("hole_summary") or []
+    target_holes = extracted_dims.get("holes") or []
+    if isinstance(target_holes, list) and target_holes:
+        if not isinstance(hole_summary, list):
+            unverified.append("缺少 OCCT 孔特征实测表，未核验孔数量与孔深")
+        else:
+            # 构造可消费的实测孔池（每个实测孔只允许被匹配一次）
+            pool: list[dict[str, Any]] = []
+            for m in hole_summary:
+                if not isinstance(m, dict):
+                    continue
+                try:
+                    d_mm = float(m.get("diameter_mm") or 0.0)
+                    cnt = int(m.get("count") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if d_mm > 0 and cnt > 0:
+                    z_rng = m.get("z_range")
+                    z_span: float | None = None
+                    if isinstance(z_rng, (list, tuple)) and len(z_rng) == 2:
+                        try:
+                            z_span = abs(float(z_rng[1]) - float(z_rng[0]))
+                        except (TypeError, ValueError):
+                            z_span = None
+                    pool.append({"diameter_mm": d_mm, "remaining": cnt, "z_span": z_span})
+
+            cb_pool: list[dict[str, Any]] = [dict(x) for x in pool]
+            total_expected_holes = 0
+            m_z_full = float(measured_bbox.get("z") or 0.0) if measured_bbox.get("z") is not None else 0.0
+
+            def _consume(buckets: list[dict[str, Any]], dia: float, need: int) -> tuple[int, list[float]]:
+                got = 0
+                spans: list[float] = []
+                # 按直径最接近顺序消费
+                for b in sorted(buckets, key=lambda x: abs(x["diameter_mm"] - dia)):
+                    if abs(b["diameter_mm"] - dia) <= 0.4 and b["remaining"] > 0:
+                        take = min(need - got, b["remaining"])
+                        b["remaining"] -= take
+                        got += take
+                        if b["z_span"] is not None:
+                            spans.append(b["z_span"])
+                        if got >= need:
+                            break
+                return got, spans
+
+            for idx, h in enumerate(target_holes, start=1):
+                if not isinstance(h, dict):
+                    continue
+                if not _is_high_confidence(h):
+                    unverified.append(f"孔组 #{idx} 未标记高置信度来源（待确认），未执行硬性拦截")
+                    continue
+                try:
+                    t_dia = float(h.get("diameter"))
+                    t_cnt = int(h.get("count") or len(h.get("positions") or []) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if t_dia <= 0 or t_cnt <= 0:
+                    continue
+                total_expected_holes += t_cnt
+                matched_cnt, spans = _consume(pool, t_dia, t_cnt)
+                if matched_cnt < t_cnt:
+                    issues.append(
+                        f"孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{t_dia:g}mm 孔，但剩余可用 OCCT 实测匹配孔仅 {matched_cnt} 个，请补全对应孔位与孔径。"
+                    )
+                else:
+                    passed.append(f"孔组 #{idx}（{t_cnt}× Ø{t_dia:g}mm）数量符合")
+                    # 盲孔深度核验
+                    htype = str(h.get("type") or "").strip().lower()
+                    t_depth_raw = h.get("depth")
+                    if htype == "blind" and t_depth_raw is not None:
+                        try:
+                            t_depth = float(t_depth_raw)
+                        except (TypeError, ValueError):
+                            t_depth = 0.0
+                        if t_depth > 0:
+                            if not spans:
+                                unverified.append(f"孔组 #{idx}（盲孔深 {t_depth:g}mm）缺少实测孔深数据，未核验")
+                            elif all(abs(sp - t_depth) > max(0.8, 0.12 * t_depth) for sp in spans):
+                                span_desc = "/".join(f"{s:g}mm" for s in spans[:3])
+                                through_note = "（已打穿）" if (m_z_full > 0 and any(s >= m_z_full - 0.5 for s in spans)) else ""
+                                issues.append(
+                                    f"盲孔深度与要求不符（第 {idx} 组 Ø{t_dia:g}mm）：要求盲孔深 {t_depth:g}mm，OCCT 实测孔深为 {span_desc}{through_note}，请修正盲孔深度。"
+                                )
+
+                cb_dia_raw = h.get("counterbore_diameter")
+                if cb_dia_raw is not None:
+                    try:
+                        cb_dia = float(cb_dia_raw)
+                    except (TypeError, ValueError):
+                        cb_dia = 0.0
+                    if cb_dia > t_dia:
+                        cb_cnt, _ = _consume(cb_pool, cb_dia, t_cnt)
+                        if cb_cnt < t_cnt:
+                            issues.append(
+                                f"沉孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{cb_dia:g}mm 沉孔，但剩余可用 OCCT 实测匹配沉孔仅 {cb_cnt} 个，请补齐沉孔特征。"
+                            )
+
+            if extracted_dims.get("complete_hole_table") is True:
+                leftover = sum(b["remaining"] for b in pool)
+                if leftover > 0:
+                    issues.append(
+                        f"存在多余未定义孔特征：图纸完整孔表要求 {total_expected_holes} 个孔，但 OCCT 额外测得 {leftover} 个未声明孔，请核对移除多余开孔。"
+                    )
+
+    # 3. 平台/台阶 Z 高度分层核验
+    z_layers = audit.get("z_face_layers") or []
+    target_platforms = extracted_dims.get("platform_heights") or []
+    if isinstance(target_platforms, list) and target_platforms:
+        measured_zs: list[float] = []
+        if isinstance(z_layers, list):
+            for zl in z_layers:
+                if isinstance(zl, dict) and zl.get("z_mm") is not None:
+                    try:
+                        measured_zs.append(float(zl["z_mm"]))
+                    except (TypeError, ValueError):
+                        pass
+        for item in target_platforms:
+            if not isinstance(item, dict) or item.get("z_mm") is None:
+                continue
+            if not _is_high_confidence(item):
+                unverified.append(f"平台 Z={item.get('z_mm')}mm 未标记高置信度来源（待确认），未执行硬性拦截")
+                continue
+            try:
+                t_z = float(item["z_mm"])
+            except (TypeError, ValueError):
+                continue
+            if not measured_zs:
+                unverified.append(f"平台 Z={t_z:g}mm 缺少 OCCT 水平面分层实测数据，未核验")
+                continue
+            if not any(abs(mz - t_z) <= 0.6 for mz in measured_zs):
+                lbl = str(item.get("label") or "").strip()
+                lbl_str = f"（{lbl}）" if lbl else ""
+                issues.append(
+                    f"平台高度与图纸不符：要求 Z={t_z:g}mm{lbl_str}，但 OCCT 实测水平面分层为 {[round(z, 2) for z in measured_zs[:8]]}，请修正台阶高度。"
+                )
+            else:
+                passed.append(f"平台高度 Z={t_z:g}mm 符合")
+
+    return {"passed": passed, "issues": issues, "unverified": unverified}
+
+
 def verify_metrics_against_spec(
     metrics: dict[str, Any],
     extracted_dims: dict[str, Any] | None,
 ) -> list[str]:
     """用 OCCT 实测几何指标对图纸高置信度目标做确定性偏差检查，返回需要修复的缺陷清单。"""
-    if not isinstance(extracted_dims, dict) or not extracted_dims:
-        return []
-
-    issues: list[str] = []
-    measured_bbox = metrics.get("bbox_mm") or {}
-    target_bbox = extracted_dims.get("bounding_box")
-    if isinstance(target_bbox, dict) and _is_high_confidence(target_bbox):
-        try:
-            t_vals = [float(target_bbox[k]) for k in ("length", "width", "height") if target_bbox.get(k) is not None]
-            m_vals = [float(measured_bbox[k]) for k in ("x", "y", "z") if measured_bbox.get(k) is not None]
-            if len(t_vals) == 3 and len(m_vals) == 3 and all(v > 0 for v in t_vals):
-                t_sorted = sorted(t_vals)
-                m_sorted = sorted(m_vals)
-                diffs = [abs(a - b) for a, b in zip(t_sorted, m_sorted)]
-                tols = [max(1.2, 0.04 * t) for t in t_sorted]
-                if any(d > tol for d, tol in zip(diffs, tols)):
-                    issues.append(
-                        f"外包尺寸与图纸标注不符：图纸要求 {t_vals[0]:.1f}×{t_vals[1]:.1f}×{t_vals[2]:.1f} mm，"
-                        f"OCCT 实测为 {m_vals[0]:.1f}×{m_vals[1]:.1f}×{m_vals[2]:.1f} mm，请按图纸外包尺寸修正。"
-                    )
-                else:
-                    # 明确 Z 为高度轴时，核对总高度是否被弄反
-                    datum = extracted_dims.get("datum") or {}
-                    if str(datum.get("up_axis") or "Z").upper() == "Z":
-                        t_h = float(target_bbox["height"])
-                        m_z = float(measured_bbox["z"])
-                        if abs(m_z - t_h) > max(1.0, 0.04 * t_h):
-                            issues.append(
-                                f"零件 Z 向总高度与图纸不符：图纸要求高度 {t_h:.1f} mm，实测 Z={m_z:.1f} mm，请核对摆放方向或拉伸高度。"
-                            )
-        except (TypeError, ValueError):
-            pass
-
-    audit = metrics.get("geometry_audit") or {}
-    hole_summary = audit.get("hole_summary") or []
-    target_holes = extracted_dims.get("holes") or []
-    if isinstance(target_holes, list) and target_holes and isinstance(hole_summary, list):
-        for h in target_holes:
-            if not _is_high_confidence(h):
-                continue
-            try:
-                t_dia = float(h.get("diameter"))
-                t_cnt = int(h.get("count") or len(h.get("positions") or []) or 0)
-            except (TypeError, ValueError):
-                continue
-            if t_dia <= 0 or t_cnt <= 0:
-                continue
-            matched_cnt = sum(
-                int(m.get("count") or 0)
-                for m in hole_summary
-                if isinstance(m, dict) and abs(float(m.get("diameter_mm") or 0.0) - t_dia) <= 0.4
-            )
-            if matched_cnt < t_cnt:
-                issues.append(
-                    f"孔数量不足：图纸明确要求 {t_cnt} 个 Ø{t_dia:g}mm 孔，但 OCCT 仅测得 {matched_cnt} 个匹配孔，请补全对应孔位与孔径。"
-                )
-
-            cb_dia_raw = h.get("counterbore_diameter")
-            if cb_dia_raw is not None:
-                try:
-                    cb_dia = float(cb_dia_raw)
-                except (TypeError, ValueError):
-                    cb_dia = 0.0
-                if cb_dia > t_dia:
-                    cb_cnt = sum(
-                        int(m.get("count") or 0)
-                        for m in hole_summary
-                        if isinstance(m, dict) and abs(float(m.get("diameter_mm") or 0.0) - cb_dia) <= 0.4
-                    )
-                    if cb_cnt < t_cnt:
-                        issues.append(
-                            f"沉孔数量不足：图纸明确要求 {t_cnt} 个 Ø{cb_dia:g}mm 沉孔，但 OCCT 仅测得 {cb_cnt} 个，请补齐沉孔特征。"
-                        )
-
-    return issues
+    return verify_metrics_against_spec_detailed(metrics, extracted_dims)["issues"]

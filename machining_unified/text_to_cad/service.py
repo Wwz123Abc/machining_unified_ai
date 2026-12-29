@@ -34,6 +34,7 @@ from machining_unified.text_to_cad.drawing_vision import (
     extract_spec_from_drawings,
     get_drawing_vlm_chain,
     load_uploaded_drawings,
+    reconcile_extracted_dims_with_text,
     verify_metrics_against_spec,
 )
 from machining_unified.text_to_cad.generator import (
@@ -554,28 +555,63 @@ def _commit_candidate_artifacts(
     return rel_dir
 
 
+def _compute_visual_context_digest(session: dict[str, Any]) -> str:
+    """计算当前构建版本的视觉审图上下文摘要（涵盖 build_id / build_key / 参考图列表 / 有效规格）。"""
+    refs = [
+        (str(r.get("image_id") or ""), str(r.get("stored_name") or ""))
+        for r in (session.get("reference_images") or [])
+        if isinstance(r, dict)
+    ]
+    payload = {
+        "build_id": session.get("build_id"),
+        "build_key": session.get("build_key"),
+        "reference_images": refs,
+        "effective_prompt": session.get("effective_prompt"),
+        "extracted_dims": session.get("extracted_dims"),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _bind_visual_audit_key(
     visual_audit: dict[str, Any] | None,
     build_key: str | None,
+    *,
+    build_id: str | None = None,
+    context_digest: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(visual_audit, dict):
         return None
     out = dict(visual_audit)
     if build_key:
         out["build_key"] = build_key
+    if build_id:
+        out["build_id"] = build_id
+    if context_digest:
+        out["context_digest"] = context_digest
+    if request_id:
+        out["request_id"] = request_id
     return out
 
 
 def _keep_matching_visual_audit(
     existing_audit: Any,
     build_key: str | None,
+    *,
+    build_id: str | None = None,
+    context_digest: str | None = None,
 ) -> dict[str, Any] | None:
-    """仅当已有审图结论明确归属当前 build_key 时保留，否则清空，避免新模型沿用旧分数。"""
+    """仅当已有审图结论明确归属当前 build_key / build_id / 上下文摘要时保留，避免换图或重建沿用旧分数。"""
     if not isinstance(existing_audit, dict):
         return None
-    if build_key and existing_audit.get("build_key") == build_key:
-        return existing_audit
-    return None
+    if not (build_key and existing_audit.get("build_key") == build_key):
+        return None
+    if build_id and existing_audit.get("build_id") and existing_audit.get("build_id") != build_id:
+        return None
+    if context_digest and existing_audit.get("context_digest") and existing_audit.get("context_digest") != context_digest:
+        return None
+    return existing_audit
 
 
 def _run_generate_repair_loop(
@@ -612,9 +648,10 @@ def _run_generate_repair_loop(
         # 装配体穿模属于可自愈软门禁：有修复额度时带上精确重叠坐标让 AI 自动修复；
         # 若修复额度已用尽且所有 B-Rep 实体合法有效，则放行交付模型并在 DFM 面板醒目标红告警，绝不让用户空手报错
         clash_defect = _format_interference_defect(run) if (hard_defect is None and assembly_expected) else None
+        # P0 硬门禁：每轮（包含最后一轮）都必须核对已确认的图纸结构化尺寸，绝不允许修复耗尽后静默放行尺寸错误模型
         spec_issues = (
             verify_metrics_against_spec(run.metrics, extracted_dims)
-            if (run.ok and hard_defect is None and extracted_dims and attempts <= MAX_REPAIR_ATTEMPTS)
+            if (run.ok and hard_defect is None and extracted_dims)
             else []
         )
         spec_defect = f"图纸结构化尺寸核验未通过：{'；'.join(spec_issues)}" if spec_issues else None
@@ -750,8 +787,9 @@ def generate_or_refine(
 
     if uploaded_records:
         if active_extracted_dims and clean_prompt:
-            # 用户已通过「✨ 识图融合」预提取并可能手工编辑了规格，直接复用不重复调用 VLM
+            # 用户已通过「✨ 识图融合」预提取规格；同步把本次文字中的显式尺寸修改合并进去，避免旧值冲突
             effective_prompt = clean_prompt
+            active_extracted_dims = reconcile_extracted_dims_with_text(active_extracted_dims, clean_prompt)
         else:
             _notify("drawing", f"正在用多模态视觉模型精读 {len(uploaded_records)} 张工程图并提取尺寸规格...")
             try:
@@ -767,16 +805,20 @@ def generate_or_refine(
                 drawing_vlm_used = str(spec_res.get("model") or "") or None
             except Exception as exc:  # noqa: BLE001
                 if clean_prompt:
-                    logger.warning("工程图自动识图失败，回退至纯文字提示词：%s", exc)
-                    drawing_warnings.append(f"工程图识图暂不可用，已按文字描述继续建模：{exc}")
+                    logger.warning("工程图自动识图失败，清除旧图约束并回退至纯文字提示词：%s", exc)
+                    drawing_warnings.append(f"工程图识图暂不可用，已清除旧图约束并仅按本次文字描述继续建模：{exc}")
                     effective_prompt = clean_prompt
-                    active_extracted_dims = session.get("extracted_dims") if isinstance(session.get("extracted_dims"), dict) else None
+                    # 换图识图失败时绝不继承上一张图的旧尺寸约束
+                    active_extracted_dims = None
                 else:
                     raise RuntimeError(f"工程图识别失败且未提供文字描述：{exc}") from exc
         active_ref_paths = [Path(r["path"]) for r in uploaded_records if Path(r["path"]).is_file()]
     else:
         if active_extracted_dims is None and isinstance(session.get("extracted_dims"), dict):
-            active_extracted_dims = session.get("extracted_dims")
+            # 纯文字多轮追改：先按本次文字更新/覆盖明确修改的尺寸字段，避免旧高度与新需求打架
+            active_extracted_dims = reconcile_extracted_dims_with_text(session.get("extracted_dims"), clean_prompt)
+        elif active_extracted_dims is not None:
+            active_extracted_dims = reconcile_extracted_dims_with_text(active_extracted_dims, clean_prompt)
         active_ref_paths = _resolve_session_reference_paths(session_id, session.get("reference_images"))
 
     _notify("kb", "正在检索国标工程知识库与高阶特征库...")
@@ -908,6 +950,13 @@ def generate_or_refine(
                         "extracted_dims": active_extracted_dims,
                         "reference_images": persisted_refs,
                     }
+                )
+                ctx_digest = _compute_visual_context_digest(latest)
+                latest["visual_audit"] = _bind_visual_audit_key(
+                    visual_audit,
+                    run.build_key,
+                    build_id=build_id,
+                    context_digest=ctx_digest,
                 )
                 note_prefix = "图纸建模：" if uploaded_records else "对话："
                 _record_version(latest, f"{note_prefix}{(clean_prompt or part_title)[:32]}")
@@ -1438,6 +1487,9 @@ def run_visual_audit_for_session(session_id: str, prompt_override: str | None = 
     """对当前会话模型执行一次实时四视图无头渲染 + VLM 视觉审图验收，并并发安全地持久化结果。"""
     session = _load_session(session_id)
     expected_build_key = session.get("build_key")
+    expected_build_id = session.get("build_id")
+    expected_context_digest = _compute_visual_context_digest(session)
+    audit_request_id = uuid.uuid4().hex[:12]
     snapshot_metrics = dict(session.get("metrics") or {})
     png_path = get_inspection_png_path(session_id)
     history = list(session.get("history") or [])
@@ -1462,20 +1514,35 @@ def run_visual_audit_for_session(session_id: str, prompt_override: str | None = 
         extracted_dims=session_dims,
     )
 
-    # 写回前在会话锁内重读最新状态：若期间已重建为新模型，绝不用旧会话覆盖新模型
+    # 写回前在会话锁内重读最新状态：核对 build_key、build_id 与完整上下文摘要（含参考图与有效规格），
+    # 即使新旧版本几何 build_key 相同但更换了参考图或规格，也绝不把旧审图结果写入新版本
     with _get_session_lock(session_id):
         latest = _load_session(session_id)
-        if expected_build_key and latest.get("build_key") != expected_build_key:
+        latest_digest = _compute_visual_context_digest(latest)
+        if (
+            (expected_build_key and latest.get("build_key") != expected_build_key)
+            or (expected_build_id and latest.get("build_id") != expected_build_id)
+            or (latest_digest != expected_context_digest)
+        ):
             logger.info(
-                "忽略过期视觉审图结果（期间模型已更新）",
+                "忽略过期视觉审图结果（期间模型、参考图或规格已更新）",
                 extra={
                     "session_id": session_id,
-                    "audit_build_key": expected_build_key,
-                    "current_build_key": latest.get("build_key"),
+                    "audit_request_id": audit_request_id,
+                    "audit_build_id": expected_build_id,
+                    "current_build_id": latest.get("build_id"),
+                    "audit_context_digest": expected_context_digest,
+                    "current_context_digest": latest_digest,
                 },
             )
             return _attach_mesh(session_id, latest)
-        latest["visual_audit"] = _bind_visual_audit_key(visual_audit, latest.get("build_key"))
+        latest["visual_audit"] = _bind_visual_audit_key(
+            visual_audit,
+            latest.get("build_key"),
+            build_id=latest.get("build_id"),
+            context_digest=latest_digest,
+            request_id=audit_request_id,
+        )
         _save_session(session_id, latest)
         return _attach_mesh(session_id, latest)
 

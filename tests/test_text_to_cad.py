@@ -244,6 +244,7 @@ def test_api_full_lifecycle_dfm_svg_versions_and_silent_defect_repair() -> None:
         "    return p.part\n"
     )
     with (
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
         patch(
             "machining_unified.text_to_cad.service.generate_cad_code",
             return_value=("初版支架", floating_code, "deepseek-reasoner", ["加强筋建模规范"], {"prompt": 120, "completion": 80}),
@@ -1546,3 +1547,319 @@ def test_drawing_vlm_fallback_on_first_model_error() -> None:
             assert calls == ["vlm-primary", "vlm-backup"]
             assert out["model"] == "vlm-backup"
             assert "支架" in out["spec_prompt"]
+
+
+def test_review_p0_final_attempt_gate_and_spec_reconciliation() -> None:
+    """专项复审 P0 回归：末轮仍须核验尺寸（防错图下载）、末轮纠正成功、纯文字改高度同步更新、换图失败不继承旧图尺寸。"""
+    import io
+    from PIL import Image
+
+    client = TestClient(app, headers={"X-Forwarded-For": "10.99.0.1"})
+
+    def _upload_one(name: str) -> str:
+        buf = io.BytesIO()
+        Image.new("RGB", (240, 180), color=(240, 240, 240)).save(buf, format="PNG")
+        r = client.post(
+            "/api/text-to-cad/upload-drawings",
+            files=[("files", (name, buf.getvalue(), "image/png"))],
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["images"][0]["image_id"]
+
+    img_a = _upload_one("draw_a.png")
+    img_b = _upload_one("draw_b.png")
+
+    wrong_code = "from build123d import *\ndef build(params):\n    return Box(24, 15, 4)\n"
+    ok_8_code = "from build123d import *\ndef build(params):\n    return Box(60, 30, 8)\n"
+    ok_14_code = "from build123d import *\ndef build(params):\n    return Box(60, 30, 14)\n"
+    spec_60_30_8 = {
+        "unit": "mm",
+        "datum": {"origin": "bottom_center", "up_axis": "Z"},
+        "bounding_box": {"length": 60.0, "width": 30.0, "height": 8.0, "source": "drawing_annotation"},
+    }
+
+    # 1. 首次建模 3 轮全错（24x15x4 vs 60x30x8）：末轮绝不放行，STEP 必须 404
+    with (
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("错尺寸", wrong_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            side_effect=[("仍错1", wrong_code), ("仍错2", wrong_code)],
+        ),
+    ):
+        r_fail = client.post(
+            "/api/text-to-cad/generate",
+            json={"prompt": "60x30x8 块", "reference_image_ids": [img_a], "extracted_dims": spec_60_30_8},
+        )
+        assert r_fail.status_code == 200
+        df = r_fail.json()
+        sid_fail = df["session_id"]
+        try:
+            assert df["error"] and "外包尺寸" in df["error"]
+            assert df["attempts"] == 3
+            assert df["mesh"] is None
+            assert not df.get("build_id")
+            assert client.get(f"/api/text-to-cad/sessions/{sid_fail}/download/step").status_code == 404
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{sid_fail}")
+
+    # 2. 末轮（第 3 次）修复成功：正常提交 60x30x8 且可下载 STEP
+    with (
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版错", wrong_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.repair_cad_code",
+            side_effect=[("修1仍错", wrong_code), ("修2正确", ok_8_code)],
+        ),
+    ):
+        r_ok = client.post(
+            "/api/text-to-cad/generate",
+            json={"prompt": "60x30x8 块", "reference_image_ids": [img_a], "extracted_dims": spec_60_30_8},
+        )
+        assert r_ok.status_code == 200
+        d_ok = r_ok.json()
+        sid = d_ok["session_id"]
+        assert d_ok["error"] is None
+        assert d_ok["attempts"] == 3
+        assert abs(d_ok["metrics"]["bbox_mm"]["z"] - 8.0) < 0.2
+        assert client.get(f"/api/text-to-cad/sessions/{sid}/download/step").status_code == 200
+
+    try:
+        # 3. 纯文字追改高度 8 -> 14mm：生成器与验收必须共同使用更新后的 14mm，1 次通过零修复
+        captured_gen_dims: list = []
+
+        def _fake_gen_14(**kwargs):
+            captured_gen_dims.append(kwargs.get("extracted_dims"))
+            return ("改高至14", ok_14_code, "deepseek-chat", [], {"prompt": 20, "completion": 20})
+
+        with (
+            patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+            patch("machining_unified.text_to_cad.service.generate_cad_code", side_effect=_fake_gen_14),
+            patch("machining_unified.text_to_cad.service.repair_cad_code") as m_repair_14,
+        ):
+            r_14 = client.post(
+                "/api/text-to-cad/generate",
+                json={"session_id": sid, "prompt": "把总高度改为 14 mm"},
+            )
+            assert r_14.status_code == 200
+            d_14 = r_14.json()
+            assert d_14["error"] is None
+            assert d_14["attempts"] == 1
+            assert m_repair_14.call_count == 0
+            assert captured_gen_dims[0]["bounding_box"]["height"] == 14.0
+            assert d_14["extracted_dims"]["bounding_box"]["height"] == 14.0
+
+        # 4. 换图 B 且识图失败（提供文字）：绝不可继承 A 的旧尺寸约束，生成与保存版本均不含旧约束
+        captured_swap_dims: list = []
+
+        def _fake_gen_swap(**kwargs):
+            captured_swap_dims.append(kwargs.get("extracted_dims"))
+            return ("按文字生成", wrong_code, "deepseek-chat", [], {"prompt": 20, "completion": 20})
+
+        with (
+            patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+            patch("machining_unified.text_to_cad.service.extract_spec_from_drawings", side_effect=RuntimeError("VLM down")),
+            patch("machining_unified.text_to_cad.service.generate_cad_code", side_effect=_fake_gen_swap),
+        ):
+            r_swap = client.post(
+                "/api/text-to-cad/generate",
+                json={"session_id": sid, "prompt": "按新图生成 24x15x4 垫块", "reference_image_ids": [img_b]},
+            )
+            assert r_swap.status_code == 200
+            d_swap = r_swap.json()
+            assert d_swap["error"] is None
+            assert captured_swap_dims == [None]
+            assert d_swap["extracted_dims"] is None
+            assert d_swap["reference_images"][0]["image_id"] == img_b
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_review_p1_delayed_visual_audit_same_build_key_new_drawing() -> None:
+    """专项复审 P1 回归：同几何 build_key 下更换参考图，图 A 延迟返回的视觉评分绝不可写入图 B 版本。"""
+    import io
+    import threading
+    from PIL import Image
+
+    client = TestClient(app, headers={"X-Forwarded-For": "10.99.0.2"})
+    same_code = "from build123d import *\ndef build(params):\n    return Box(60, 30, 8)\n"
+
+    def _up(name: str, color: tuple[int, int, int]) -> str:
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 150), color=color).save(buf, format="PNG")
+        r = client.post("/api/text-to-cad/upload-drawings", files=[("files", (name, buf.getvalue(), "image/png"))])
+        assert r.status_code == 200
+        return r.json()["images"][0]["image_id"]
+
+    img_a = _up("a.png", (255, 240, 240))
+    img_b = _up("b.png", (240, 240, 255))
+
+    with (
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("图A建模", same_code, "deepseek-chat", [], {"prompt": 10, "completion": 10}),
+        ),
+        patch(
+            "machining_unified.text_to_cad.service.extract_spec_from_drawings",
+            return_value={"spec_prompt": "图A规格", "extracted_dims": {}, "warnings": [], "model": "m", "spec_fingerprint": "a"},
+        ),
+    ):
+        r1 = client.post("/api/text-to-cad/generate", json={"prompt": "", "reference_image_ids": [img_a]})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        sid = d1["session_id"]
+        b1_key = d1["build_key"]
+
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_critic(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=10.0)
+            return {"enabled": True, "approved": True, "score": 97, "summary": "from A", "issues": [], "model": "mock-vlm"}
+
+        t_err: list[Exception] = []
+
+        def _run_audit_a():
+            try:
+                with patch("machining_unified.text_to_cad.service.critique_four_view_png", side_effect=_slow_critic):
+                    from machining_unified.text_to_cad.service import run_visual_audit_for_session
+
+                    run_visual_audit_for_session(sid)
+            except Exception as exc:
+                t_err.append(exc)
+
+        th = threading.Thread(target=_run_audit_a)
+        th.start()
+        assert entered.wait(timeout=5.0)
+
+        # 图 A 审图挂起期间，同一会话改用图 B 并生成完全相同几何代码（build_key 相同，build_id 与参考图已变）
+        with (
+            patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+            patch(
+                "machining_unified.text_to_cad.service.generate_cad_code",
+                return_value=("图B建模", same_code, "deepseek-chat", [], {"prompt": 10, "completion": 10}),
+            ),
+            patch(
+                "machining_unified.text_to_cad.service.extract_spec_from_drawings",
+                return_value={"spec_prompt": "图B规格", "extracted_dims": {}, "warnings": [], "model": "m", "spec_fingerprint": "b"},
+            ),
+        ):
+            r2 = client.post("/api/text-to-cad/generate", json={"session_id": sid, "prompt": "", "reference_image_ids": [img_b]})
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["build_key"] == b1_key
+            assert d2["build_id"] != d1["build_id"]
+            assert d2["visual_audit"] is None
+
+        release.set()
+        th.join(timeout=5.0)
+        assert not t_err
+
+        # 图 B 版本绝不可被图 A 的 97 分 / "from A" 污染
+        latest = client.get(f"/api/text-to-cad/sessions/{sid}").json()
+        assert latest["build_id"] == d2["build_id"]
+        assert latest["visual_audit"] is None
+    finally:
+        client.delete(f"/api/text-to-cad/sessions/{sid}")
+
+
+def test_review_p1_p2_geometry_edge_cases_and_pdf_bounds() -> None:
+    """专项复审 P1/P2 回归：同径孔防重复计数、盲孔深度、平台高度、局部尺寸、公差、缺失来源、超长图幅与截页提示。"""
+    import pymupdf
+    from machining_unified.text_to_cad.drawing_vision import (
+        HIGHRES_LONG_EDGE,
+        verify_metrics_against_spec_detailed,
+    )
+
+    metrics = {
+        "bbox_mm": {"x": 60.0, "y": 30.0, "z": 8.0},
+        "geometry_audit": {
+            "hole_summary": [{"diameter_mm": 4.0, "count": 2, "z_range": [0.0, 8.0]}],
+            "z_face_layers": [{"z_mm": 8.0, "face_count": 1, "total_area_mm2": 1700.0}],
+        },
+    }
+
+    # 1. 两组各需 2 个 Ø4 孔（共需 4 个），实测仅 2 个 -> 必须报错（禁止重复计数）
+    res_dup = verify_metrics_against_spec_detailed(
+        metrics,
+        {
+            "holes": [
+                {"diameter": 4.0, "count": 2, "source": "drawing_annotation"},
+                {"diameter": 4.0, "count": 2, "source": "drawing_annotation"},
+            ]
+        },
+    )
+    assert any("孔数量不足" in x for x in res_dup["issues"]), res_dup
+
+    # 2. 完整孔表仅要求 1 个 Ø4 孔，实测 2 个 -> 报告多余孔
+    res_extra = verify_metrics_against_spec_detailed(
+        metrics,
+        {
+            "complete_hole_table": True,
+            "holes": [{"diameter": 4.0, "count": 1, "source": "drawing_annotation"}],
+        },
+    )
+    assert any("多余" in x for x in res_extra["issues"]), res_extra
+
+    # 3. 盲孔深 3mm + 平台 Z=4mm -> 均须报偏差
+    res_blind_plat = verify_metrics_against_spec_detailed(
+        metrics,
+        {
+            "holes": [{"type": "blind", "diameter": 4.0, "depth": 3.0, "count": 2, "source": "drawing_annotation"}],
+            "platform_heights": [{"z_mm": 4.0, "label": "中间台阶", "source": "drawing_annotation"}],
+        },
+    )
+    assert any("盲孔深度" in x for x in res_blind_plat["issues"]), res_blind_plat
+    assert any("平台高度" in x for x in res_blind_plat["issues"]), res_blind_plat
+
+    # 4. 局部尺寸：单独指定高度 14mm -> 独立校验 Z 轴并报错
+    res_h = verify_metrics_against_spec_detailed(
+        metrics,
+        {"datum": {"up_axis": "Z"}, "bounding_box": {"height": 14.0, "source": "user_override"}},
+    )
+    assert any("Z 向总高度" in x for x in res_h["issues"]), res_h
+
+    # 5. 62mm vs 60mm（偏差 2mm）-> 必须报错
+    res_tol = verify_metrics_against_spec_detailed(
+        metrics,
+        {"bounding_box": {"length": 62.0, "width": 30.0, "height": 8.0, "source": "drawing_annotation"}},
+    )
+    assert any("外包尺寸" in x for x in res_tol["issues"]), res_tol
+
+    # 6. 缺失 source 的 40x30x8 -> 进入 unverified，不得误报硬偏差
+    res_nosrc = verify_metrics_against_spec_detailed(
+        metrics,
+        {"bounding_box": {"length": 40.0, "width": 30.0, "height": 8.0}},
+    )
+    assert res_nosrc["issues"] == []
+    assert len(res_nosrc["unverified"]) >= 1
+
+    # 7. 超长图幅 5000x100pt PDF 渲染后长边严格 <= HIGHRES_LONG_EDGE，且 5 页 PDF 返回 skipped_pages=[5]
+    client = TestClient(app)
+    pdf_doc = pymupdf.open()
+    for i in range(5):
+        p = pdf_doc.new_page(width=5000 if i == 0 else 400, height=100 if i == 0 else 300)
+        p.insert_text((20, 50), f"Page {i + 1}")
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    r_pdf = client.post(
+        "/api/text-to-cad/upload-drawings",
+        files=[("files", ("wide_5p.pdf", pdf_bytes, "application/pdf"))],
+    )
+    assert r_pdf.status_code == 200, r_pdf.text
+    d_pdf = r_pdf.json()
+    assert d_pdf["count"] == 4
+    assert max(d_pdf["images"][0]["width"], d_pdf["images"][0]["height"]) <= HIGHRES_LONG_EDGE
+    assert len(d_pdf["skipped_pages"]) == 1
+    assert d_pdf["skipped_pages"][0]["included_pages"] == [1, 2, 3, 4]
+    assert d_pdf["skipped_pages"][0]["skipped_pages"] == [5]

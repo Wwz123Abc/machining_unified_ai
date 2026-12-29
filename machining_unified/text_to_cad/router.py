@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -16,9 +17,10 @@ from pydantic import BaseModel, Field
 from machining_unified.text_to_cad import concept_3d
 from machining_unified.text_to_cad import service as t2c_service
 from machining_unified.text_to_cad.drawing_vision import (
+    MAX_UPLOAD_FILE_BYTES,
     extract_spec_from_drawings,
     load_uploaded_drawings,
-    normalize_uploaded_drawings,
+    normalize_uploaded_drawings_with_report,
 )
 from machining_unified.text_to_cad.sandbox import SandboxBusyError
 from machining_unified.text_to_cad.telemetry import GENERATE_RATE_LIMITER
@@ -138,19 +140,54 @@ def refine_prompt_endpoint(req: GenerateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"提示词润色失败：{exc}") from exc
 
 
+_MAX_UPLOAD_TOTAL_BYTES = 32 * 1024 * 1024  # 单次请求累计最多 32 MB
+_UPLOAD_CHUNK_BYTES = 256 * 1024
+_UPLOAD_RENDER_SEMAPHORE = threading.Semaphore(4)
+
+
+def _normalize_drawings_bounded(
+    payloads: list[tuple[str, bytes]],
+    existing_count: int,
+) -> dict[str, Any]:
+    with _UPLOAD_RENDER_SEMAPHORE:
+        return normalize_uploaded_drawings_with_report(payloads, existing_count=existing_count)
+
+
 @router.post("/upload-drawings")
 async def upload_drawings_endpoint(
     files: list[UploadFile] = File(...),
     existing_count: int = Form(default=0),
 ) -> dict[str, Any]:
-    """上传 2D 工程图 / 三视图 / 剖视图（支持 PNG/JPG/WebP/PDF，合计最多 4 张）。"""
+    """上传 2D 工程图 / 三视图 / 剖视图（分块限流读取，支持 PNG/JPG/WebP/PDF，合计最多 4 张）。"""
     payloads: list[tuple[str, bytes]] = []
+    total_read = 0
     for f in files:
-        data = await f.read()
-        payloads.append((f.filename or "drawing.png", data))
+        fname = f.filename or "drawing.png"
+        chunks: list[bytes] = []
+        file_read = 0
+        try:
+            while True:
+                chunk = await f.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                file_read += len(chunk)
+                total_read += len(chunk)
+                if file_read > MAX_UPLOAD_FILE_BYTES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"文件「{fname}」超过 15 MB 上限，请压缩或裁剪后重试",
+                    )
+                if total_read > _MAX_UPLOAD_TOTAL_BYTES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="单次上传文件总大小超过 32 MB 上限，请分批上传或压缩后重试",
+                    )
+                chunks.append(chunk)
+        finally:
+            await f.close()
+        payloads.append((fname, b"".join(chunks)))
     try:
-        items = normalize_uploaded_drawings(payloads, existing_count=existing_count)
-        return {"images": items, "count": len(items)}
+        return await asyncio.to_thread(_normalize_drawings_bounded, payloads, existing_count)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001

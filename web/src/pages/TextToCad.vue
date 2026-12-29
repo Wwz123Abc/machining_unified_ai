@@ -66,9 +66,67 @@ const drawingDragOver = ref(false);
 const drawingFileInputRef = ref<HTMLInputElement | null>(null);
 const cachedExtractedDims = ref<Record<string, unknown> | null>(null);
 const cachedDimsImageKey = ref("");
+const cachedDimsPromptSnapshot = ref("");
+const cachedDimsSessionKey = ref("");
 const drawingWarnings = ref<string[]>([]);
 const previewDrawingOpen = ref(false);
 const previewDrawingItem = ref<UploadedDrawingItem | null>(null);
+
+interface SessionComposerDraft {
+  promptInput: string;
+  lastRawPrompt: string;
+  uploadedDrawings: UploadedDrawingItem[];
+  cachedExtractedDims: Record<string, unknown> | null;
+  cachedDimsImageKey: string;
+  cachedDimsPromptSnapshot: string;
+  cachedDimsSessionKey: string;
+  drawingWarnings: string[];
+}
+const sessionDrafts = new Map<string, SessionComposerDraft>();
+let composerEpoch = 0;
+
+function currentDraftKey(sid?: string | null): string {
+  const s = sid !== undefined ? sid : session.value?.session_id;
+  return s || "__new__";
+}
+
+function saveCurrentComposerDraft() {
+  const key = currentDraftKey();
+  sessionDrafts.set(key, {
+    promptInput: promptInput.value,
+    lastRawPrompt: lastRawPrompt.value,
+    uploadedDrawings: [...uploadedDrawings.value],
+    cachedExtractedDims: cachedExtractedDims.value,
+    cachedDimsImageKey: cachedDimsImageKey.value,
+    cachedDimsPromptSnapshot: cachedDimsPromptSnapshot.value,
+    cachedDimsSessionKey: cachedDimsSessionKey.value,
+    drawingWarnings: [...drawingWarnings.value],
+  });
+}
+
+function restoreComposerDraftFor(sid?: string | null) {
+  composerEpoch += 1;
+  const draft = sessionDrafts.get(currentDraftKey(sid));
+  if (draft) {
+    promptInput.value = draft.promptInput;
+    lastRawPrompt.value = draft.lastRawPrompt;
+    uploadedDrawings.value = [...draft.uploadedDrawings];
+    cachedExtractedDims.value = draft.cachedExtractedDims;
+    cachedDimsImageKey.value = draft.cachedDimsImageKey;
+    cachedDimsPromptSnapshot.value = draft.cachedDimsPromptSnapshot;
+    cachedDimsSessionKey.value = draft.cachedDimsSessionKey;
+    drawingWarnings.value = [...draft.drawingWarnings];
+  } else {
+    promptInput.value = "";
+    lastRawPrompt.value = "";
+    uploadedDrawings.value = [];
+    cachedExtractedDims.value = null;
+    cachedDimsImageKey.value = "";
+    cachedDimsPromptSnapshot.value = "";
+    cachedDimsSessionKey.value = "";
+    drawingWarnings.value = [];
+  }
+}
 const codeDraft = ref("");
 const paramValues = ref<Record<string, number | boolean>>({});
 const activeRightTab = ref<"params" | "dfm" | "code" | "versions" | "similar">("params");
@@ -382,10 +440,12 @@ async function onOpenHistoryDrawer() {
 
 async function onSelectHistorySession(item: SessionSummary) {
   if (isBusy.value) return;
+  saveCurrentComposerDraft();
   rebuilding.value = true;
   try {
     const res = await loadSessionById(item.session_id);
     syncFromSession(res);
+    restoreComposerDraftFor(res.session_id);
     similarHits.value = [];
     similarSummary.value = "";
     historyDrawerOpen.value = false;
@@ -417,6 +477,7 @@ async function onDeleteHistorySession(item: SessionSummary) {
 
 async function onLoadTemplate(tpl: CadTemplateItem) {
   if (isBusy.value) return;
+  saveCurrentComposerDraft();
   templatePopoverOpen.value = false;
   rebuilding.value = true;
   similarHits.value = [];
@@ -424,6 +485,7 @@ async function onLoadTemplate(tpl: CadTemplateItem) {
   try {
     const res = await createFromTemplate(tpl.id);
     syncFromSession(res);
+    restoreComposerDraftFor(res.session_id);
     activeRightTab.value = "params";
     ElMessage.success(`已加载模板「${tpl.name}」`);
   } catch (err) {
@@ -465,19 +527,37 @@ async function handleDrawingFiles(fileList: File[]) {
     ElMessage.warning("单次最多上传 4 张工程图，请先移除部分参考图");
     return;
   }
+  const reqKey = currentDraftKey();
+  const reqEpoch = composerEpoch;
   uploadingDrawings.value = true;
   lastErrorDetail.value = "";
   try {
     const res = await uploadDrawingFiles(fileList, uploadedDrawings.value.length);
+    // 防止上传期间切换会话或清空附件导致迟到响应串入当前会话
+    if (currentDraftKey() !== reqKey || composerEpoch !== reqEpoch) {
+      return;
+    }
     if (res.images?.length) {
       uploadedDrawings.value = [...uploadedDrawings.value, ...res.images].slice(0, 4);
       cachedExtractedDims.value = null;
       cachedDimsImageKey.value = "";
+      cachedDimsPromptSnapshot.value = "";
+      cachedDimsSessionKey.value = "";
       drawingWarnings.value = [];
       ElMessage.success(`已添加 ${res.images.length} 张参考工程图（共 ${uploadedDrawings.value.length}/4 张）`);
     }
+    if (res.skipped_pages?.length) {
+      const sp = res.skipped_pages[0];
+      ElMessage.warning(
+        `PDF「${sp.filename}」共 ${sp.total_pages} 页，已采用第 ${sp.included_pages.join(",")} 页，跳过第 ${sp.skipped_pages.join(",")} 页（最多 4 张）`,
+      );
+    } else if (res.skipped_files?.length) {
+      ElMessage.warning(`超出 4 张上限，已忽略：${res.skipped_files.join("、")}`);
+    }
   } catch (err) {
-    showPersistentError("工程图上传失败", err);
+    if (currentDraftKey() === reqKey && composerEpoch === reqEpoch) {
+      showPersistentError("工程图上传失败", err);
+    }
   } finally {
     uploadingDrawings.value = false;
   }
@@ -531,18 +611,24 @@ async function onComposerDrop(e: DragEvent) {
 }
 
 function removeUploadedDrawing(imageId: string) {
+  composerEpoch += 1;
   uploadedDrawings.value = uploadedDrawings.value.filter((item) => item.image_id !== imageId);
   cachedExtractedDims.value = null;
   cachedDimsImageKey.value = "";
+  cachedDimsPromptSnapshot.value = "";
+  cachedDimsSessionKey.value = "";
   if (uploadedDrawings.value.length === 0) {
     drawingWarnings.value = [];
   }
 }
 
 function clearUploadedDrawings() {
+  composerEpoch += 1;
   uploadedDrawings.value = [];
   cachedExtractedDims.value = null;
   cachedDimsImageKey.value = "";
+  cachedDimsPromptSnapshot.value = "";
+  cachedDimsSessionKey.value = "";
   drawingWarnings.value = [];
 }
 
@@ -555,16 +641,23 @@ async function onRefinePrompt() {
   const text = promptInput.value.trim();
   const hasDrawings = uploadedDrawings.value.length > 0;
   if ((!text && !hasDrawings) || isBusy.value || refiningPrompt.value || uploadingDrawings.value) return;
+  const reqKey = currentDraftKey();
+  const reqEpoch = composerEpoch;
   refiningPrompt.value = true;
   lastErrorDetail.value = "";
   try {
     if (hasDrawings) {
       const ids = uploadedDrawings.value.map((d) => d.image_id);
       const res = await extractDrawingSpec(ids, text, session.value?.session_id || null);
+      if (currentDraftKey() !== reqKey || composerEpoch !== reqEpoch) {
+        return;
+      }
       if (text) lastRawPrompt.value = text;
       promptInput.value = res.spec_prompt;
       cachedExtractedDims.value = res.extracted_dims || null;
       cachedDimsImageKey.value = ids.join(",");
+      cachedDimsPromptSnapshot.value = res.spec_prompt.trim();
+      cachedDimsSessionKey.value = reqKey;
       drawingWarnings.value = res.warnings || [];
       ElMessage.success(
         `已完成识图融合（${res.model}），请确认尺寸后点击发送`,
@@ -575,13 +668,18 @@ async function onRefinePrompt() {
         session.value?.session_id || null,
         selectedModelId.value || null,
       );
+      if (currentDraftKey() !== reqKey || composerEpoch !== reqEpoch) {
+        return;
+      }
       lastRawPrompt.value = text;
       promptInput.value = res.refined_prompt;
       const kbNote = res.kb_tags?.length ? `（已补全：${res.kb_tags.slice(0, 2).join("、")}）` : "";
       ElMessage.success(`提示词已润色${kbNote}，可微调后直接发送`);
     }
   } catch (err) {
-    showPersistentError(hasDrawings ? "工程图识图融合失败" : "AI 润色失败", err);
+    if (currentDraftKey() === reqKey && composerEpoch === reqEpoch) {
+      showPersistentError(hasDrawings ? "工程图识图融合失败" : "AI 润色失败", err);
+    }
   } finally {
     refiningPrompt.value = false;
   }
@@ -591,20 +689,32 @@ function onRestoreRawPrompt() {
   if (!lastRawPrompt.value) return;
   promptInput.value = lastRawPrompt.value;
   lastRawPrompt.value = "";
+  // 还原原文后必须作废融合缓存，避免发送过期结构化尺寸
+  cachedExtractedDims.value = null;
+  cachedDimsImageKey.value = "";
+  cachedDimsPromptSnapshot.value = "";
+  cachedDimsSessionKey.value = "";
 }
 
 async function onGenerate() {
   const text = promptInput.value.trim();
   const hasDrawings = uploadedDrawings.value.length > 0;
   if ((!text && !hasDrawings) || isBusy.value || refiningPrompt.value || uploadingDrawings.value) return;
-  lastRawPrompt.value = "";
+  const reqKey = currentDraftKey();
   lastErrorDetail.value = "";
   generating.value = true;
   const refIds = uploadedDrawings.value.map((d) => d.image_id);
-  const reusableDims =
-    hasDrawings && cachedExtractedDims.value && cachedDimsImageKey.value === refIds.join(",")
-      ? cachedExtractedDims.value
-      : null;
+  // 仅当会话、参考图顺序与融合后的文本快照全部一致时才直接复用缓存规格；
+  // 若用户手工改过尺寸文字，则不发送过期 cachedExtractedDims，由后端按最新文字+图纸重新融合
+  const canReuseCachedDims = Boolean(
+    hasDrawings
+      && cachedExtractedDims.value
+      && cachedDimsSessionKey.value === reqKey
+      && cachedDimsImageKey.value === refIds.join(",")
+      && cachedDimsPromptSnapshot.value
+      && text === cachedDimsPromptSnapshot.value,
+  );
+  const reusableDims = canReuseCachedDims ? cachedExtractedDims.value : null;
   streamStage.value = hasDrawings && !reusableDims ? "drawing" : "kb";
   streamStageText.value =
     hasDrawings && !reusableDims
@@ -629,14 +739,18 @@ async function onGenerate() {
         ? { referenceImageIds: refIds, extractedDims: reusableDims }
         : undefined,
     );
-    promptInput.value = "";
-    clearUploadedDrawings();
     syncFromSession(res);
     if (res.error) {
+      // 业务失败时保留用户输入与参考图附件，方便直接微调重试
       lastErrorDetail.value = `建模未通过验收：${res.error}`;
       activeRightTab.value = "code";
-      ElMessage.warning({ message: "代码未通过编译或验收，详情已保留在左侧报错栏", duration: 6000, showClose: true });
+      ElMessage.warning({ message: "代码未通过编译或验收，输入与参考图已保留，可直接修改重试", duration: 6000, showClose: true });
     } else {
+      lastRawPrompt.value = "";
+      promptInput.value = "";
+      clearUploadedDrawings();
+      sessionDrafts.delete(reqKey);
+      if (res.session_id) sessionDrafts.delete(res.session_id);
       activeRightTab.value = res.params_schema?.length ? "params" : "dfm";
       ElMessage.success(`建模完成（耗时 ${Math.round(res.build_ms)} ms）`);
     }
@@ -717,14 +831,14 @@ async function onRevertVersion(version: number) {
 }
 
 function onNewSession() {
+  saveCurrentComposerDraft();
   session.value = null;
   codeDraft.value = "";
   paramValues.value = {};
   pickedSurface.value = null;
   similarHits.value = [];
   similarSummary.value = "";
-  promptInput.value = "";
-  clearUploadedDrawings();
+  restoreComposerDraftFor(null);
   try {
     localStorage.removeItem(LAST_SESSION_KEY);
   } catch {
