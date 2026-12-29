@@ -241,9 +241,9 @@ const isZenMode = computed(() => leftCollapsed.value && rightCollapsed.value && 
 
 const studioGridStyle = computed(() => {
   const cols: string[] = [];
-  if (!leftCollapsed.value) cols.push("minmax(320px, 360px)");
-  cols.push("minmax(440px, 1fr)");
-  if (!rightCollapsed.value) cols.push("minmax(320px, 355px)");
+  if (!leftCollapsed.value) cols.push("minmax(340px, 385px)");
+  cols.push("minmax(400px, 1fr)");
+  if (!rightCollapsed.value) cols.push("minmax(310px, 345px)");
   return { gridTemplateColumns: cols.join(" ") };
 });
 
@@ -722,6 +722,11 @@ async function onGenerate() {
       : "正在连接建模服务并检索国标知识库...";
   similarHits.value = [];
   similarSummary.value = "";
+  nextTick(() => {
+    if (chatScrollEl.value) {
+      chatScrollEl.value.scrollTop = chatScrollEl.value.scrollHeight;
+    }
+  });
   try {
     const res = await generateCadModelStream(
       text,
@@ -1247,8 +1252,9 @@ onBeforeUnmount(() => {
           <el-input
             v-model="promptInput"
             type="textarea"
-            :autosize="{ minRows: 2, maxRows: 4 }"
+            :autosize="{ minRows: 2, maxRows: 5 }"
             resize="none"
+            class="composer-textarea"
             :disabled="isBusy"
             :placeholder="
               uploadedDrawings.length
@@ -1259,10 +1265,18 @@ onBeforeUnmount(() => {
             @paste="onComposerPaste"
           />
           <div class="composer-actions">
-            <span class="composer-hint">
-              build123d {{ status?.build123d_version || "" }} · 热核 · 国标 RAG
-            </span>
             <div class="composer-btn-group">
+              <el-button
+                size="small"
+                plain
+                class="composer-attach-btn"
+                :loading="uploadingDrawings"
+                :disabled="generating || rebuilding || refiningPrompt || uploadedDrawings.length >= 4"
+                title="可选附加 2D 工程图 / 三视图 / 剖视图（PNG/JPG/WebP/PDF，最多 4 张，也支持拖拽与 Ctrl+V 粘贴）"
+                @click="onTriggerDrawingPicker"
+              >
+                📎 附图{{ uploadedDrawings.length ? `(${uploadedDrawings.length})` : "" }}
+              </el-button>
               <el-button
                 v-if="lastRawPrompt"
                 size="small"
@@ -1271,16 +1285,6 @@ onBeforeUnmount(() => {
                 @click="onRestoreRawPrompt"
               >
                 还原原文
-              </el-button>
-              <el-button
-                size="small"
-                plain
-                :loading="uploadingDrawings"
-                :disabled="generating || rebuilding || refiningPrompt || uploadedDrawings.length >= 4"
-                title="可选附加 2D 工程图 / 三视图 / 剖视图（PNG/JPG/WebP/PDF，最多 4 张，也支持拖拽与 Ctrl+V 粘贴）"
-                @click="onTriggerDrawingPicker"
-              >
-                📎 附图{{ uploadedDrawings.length ? `(${uploadedDrawings.length})` : "" }}
               </el-button>
               <el-button
                 size="small"
@@ -1306,6 +1310,9 @@ onBeforeUnmount(() => {
               >
                 发送
               </el-button>
+            </div>
+            <div class="composer-hint">
+              build123d {{ status?.build123d_version || "" }} · 热核 · 国标 RAG · 支持拖拽/粘贴工程图
             </div>
           </div>
         </div>
@@ -2051,7 +2058,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 2px 2px 7px;
   border-bottom: 1px solid var(--t2c-border);
   flex-shrink: 0;
@@ -2060,7 +2068,8 @@ onBeforeUnmount(() => {
 .workspace-bar__group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -2071,7 +2080,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 240px;
+  max-width: 180px;
 }
 
 .ws-btn {
@@ -2079,7 +2088,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--t2c-border);
   color: var(--t2c-text-muted);
   font-size: 11.5px;
-  padding: 3px 9px;
+  padding: 3px 7px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -2122,8 +2131,10 @@ onBeforeUnmount(() => {
 
 .t2c-pane--left {
   padding: 12px 14px;
-  gap: 10px;
-  overflow: visible;
+  gap: 8px;
+  overflow: hidden;
+  min-height: 0;
+  max-height: 100%;
   position: relative;
   z-index: 20;
 }
@@ -2135,6 +2146,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--t2c-border);
+  flex-shrink: 0;
 }
 
 .left-control-row {
@@ -2142,6 +2154,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   position: relative;
+  flex-shrink: 0;
 }
 
 .left-control-row__model {
@@ -2184,7 +2197,8 @@ onBeforeUnmount(() => {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 324px;
+  width: min(324px, calc(100vw - 48px));
+  max-width: 340px;
   z-index: 120;
   background: rgba(24, 29, 36, 0.96);
   backdrop-filter: blur(18px);
@@ -2359,18 +2373,19 @@ onBeforeUnmount(() => {
 }
 
 .stream-steps {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
 }
 
 .stream-step {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: 10.5px;
   color: var(--t2c-text-muted);
   opacity: 0.6;
+  white-space: nowrap;
 }
 
 .stream-step__dot {
@@ -2642,12 +2657,13 @@ onBeforeUnmount(() => {
 }
 
 .chat-history {
-  flex: 1;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 90px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   padding: 2px 4px 4px 0;
 }
 
@@ -2722,6 +2738,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .picked-banner__text {
@@ -2740,6 +2757,15 @@ onBeforeUnmount(() => {
   padding-top: 8px;
   border-top: 1px solid var(--el-border-color-lighter);
   transition: border-color 0.15s ease, background-color 0.15s ease;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.composer-textarea :deep(.el-textarea__inner) {
+  max-height: 120px;
+  overflow-y: auto;
+  line-height: 1.48;
+  font-size: 12.5px;
 }
 
 .chat-composer--dragover {
@@ -2843,6 +2869,8 @@ onBeforeUnmount(() => {
   gap: 2px;
   padding-top: 2px;
   border-top: 1px dashed rgba(251, 191, 36, 0.25);
+  max-height: 54px;
+  overflow-y: auto;
 }
 
 .drawing-warnings__item {
@@ -2873,20 +2901,20 @@ onBeforeUnmount(() => {
 
 .composer-actions {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .error-persist-banner {
   background: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(248, 113, 113, 0.48);
   border-radius: 7px;
-  padding: 8px 10px;
-  margin-bottom: 6px;
+  padding: 7px 9px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .error-persist-banner__head {
@@ -2922,12 +2950,12 @@ onBeforeUnmount(() => {
 }
 
 .error-persist-banner__body {
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 11.5px;
+  line-height: 1.45;
   color: #fee2e2;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 120px;
+  max-height: 78px;
   overflow-y: auto;
   user-select: text;
 }
@@ -2935,13 +2963,50 @@ onBeforeUnmount(() => {
 .composer-btn-group {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
-  flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.composer-btn-group :deep(.el-button + .el-button) {
+  margin-left: 0 !important;
+}
+
+.composer-btn-group :deep(.el-button--small) {
+  padding: 5px 9px;
+  height: 26px;
+  font-size: 12px;
+}
+
+.composer-btn-group :deep(.el-button--info.is-plain) {
+  background: rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: #bae6fd;
+}
+
+.composer-btn-group :deep(.el-button--info.is-plain:hover:not(.is-disabled)) {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #f0f9ff;
+}
+
+.composer-btn-group :deep(.el-button.is-disabled) {
+  opacity: 0.42 !important;
+  filter: grayscale(0.25);
+}
+
+.composer-attach-btn {
+  margin-right: auto;
 }
 
 .composer-hint {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--ind-text-placeholder);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .viewport-wrap {
@@ -3002,6 +3067,9 @@ onBeforeUnmount(() => {
   color: var(--ind-text);
   font-weight: 500;
   white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  flex-shrink: 0;
 }
 
 .metric-sub {
@@ -3014,6 +3082,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+  min-width: max-content;
 }
 
 .material-select {
