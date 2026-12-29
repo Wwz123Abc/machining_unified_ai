@@ -333,3 +333,198 @@ def retrieve_engineering_context(
         f"{blocks}"
     )
     return context, tags
+
+
+@dataclass(frozen=True)
+class ModelingStrategy:
+    id: str
+    feature_name: str
+    keywords: tuple[str, ...]
+    primary_method: str
+    fallback_method: str
+    constraints: tuple[str, ...]
+    code_hint: str = ""
+
+
+_MODELING_STRATEGIES: list[ModelingStrategy] = [
+    ModelingStrategy(
+        id="rect_plate",
+        feature_name="矩形板",
+        keywords=("安装板", "底板", "平板", "垫板", "矩形板", "plate", "base"),
+        primary_method="使用 Box(L, W, H, align=(Align.CENTER, Align.CENTER, Align.MIN)) 定位在 Z=0",
+        fallback_method="在 Plane.XY 上用 Rectangle / RectangleRounded 草图拉伸 extrude(amount=H)",
+        constraints=("底面严格位于 Z=0", "开孔深度至少为 H + 2.0 mm 避免共面奇异"),
+    ),
+    ModelingStrategy(
+        id="cylindrical_pin",
+        feature_name="圆柱销",
+        keywords=("圆柱销", "定位销", "销杆", "销轴", "圆杆", "pin", "dowel", "rod"),
+        primary_method="使用 Cylinder(radius=d/2, height=h, align=(Align.CENTER, Align.CENTER, Align.MIN))",
+        fallback_method="在 Plane.XY 上画 Circle(d/2) 后 extrude(amount=h)",
+        constraints=("明确轴线方向与端面 Z 基准", "与其他零件配合时留合理间隙防止穿模"),
+    ),
+    ModelingStrategy(
+        id="stepped_shaft",
+        feature_name="阶梯轴",
+        keywords=("阶梯轴", "传动轴", "主轴", "转轴", "stepped shaft", "shaft"),
+        primary_method="分段同轴 Cylinder 重叠 0.2mm 融合，或直接调用 machining_cad.stepped_shaft_with_keyway",
+        fallback_method="在 Plane.XZ 上绘制半截面 Polyline(close=True) 绕 Axis.Z 执行 revolve()",
+        constraints=("各轴段严格同轴", "相邻段重叠融合避免产生分离实体"),
+    ),
+    ModelingStrategy(
+        id="tapered_tip",
+        feature_name="锥形轴端",
+        keywords=("锥形", "圆锥", "锥端", "倒锥", "锥度", "cone", "taper"),
+        primary_method="使用 Cone(bottom_radius=r1, top_radius=r2, height=h) 与直杆重叠 0.2mm 融合",
+        fallback_method="在 Plane.XZ 上绘制梯形/三角形截面绕 Axis.Z 执行 revolve()",
+        constraints=("锥体大端与圆柱端面直径严格相等且同轴", "避免尖端零厚度退化面"),
+    ),
+    ModelingStrategy(
+        id="ring_groove",
+        feature_name="圆环槽 / 卡簧槽",
+        keywords=("环槽", "圆环槽", "卡簧槽", "挡圈槽", "退刀槽", "凹槽", "groove", "circlip"),
+        primary_method="构造同轴外径大于轴径、内径等于槽底径的环形圆柱（外圆柱减内圆柱）执行 Mode.SUBTRACT",
+        fallback_method="在 Plane.XZ 上绘制槽截面矩形绕 Axis.Z 执行 revolve(mode=Mode.SUBTRACT)",
+        constraints=("槽中心与轴线严格同轴", "槽宽与轴向 Z 位置精确对齐，槽深不超过轴半径的 40%"),
+    ),
+    ModelingStrategy(
+        id="split_sleeve",
+        feature_name="开口卷筒 / 开口卡环",
+        keywords=("开口卷筒", "卷筒", "开口套", "卡环", "开口环", "c型环", "套筒", "split sleeve", "c-clip", "clip"),
+        primary_method="直接调用 machining_cad.split_sleeve(outer_diameter, inner_diameter, length, opening_angle_deg) 或扇形圆柱减内部同轴圆柱",
+        fallback_method="在 Plane.XY 上用内外同心圆弧 + 两端连线构造封闭圆弧截面后沿轴向 extrude(amount=length)",
+        constraints=(
+            "内外圆柱必须严格同轴",
+            "保证壁厚恒定 (OD - ID)/2 > 0",
+            "保证开口角度准确且生成非零体积有效实体",
+            "禁止用错误的草图旋转平面导致零体积实体",
+        ),
+        code_hint="from machining_cad import split_sleeve\nsleeve = split_sleeve(outer_diameter=16.0, inner_diameter=12.0, length=18.0, opening_angle_deg=60.0)",
+    ),
+    ModelingStrategy(
+        id="l_bent_rod",
+        feature_name="L形弯杆 / 折弯销",
+        keywords=("l形", "l型", "弯杆", "弯头", "折弯销", "折弯杆", "肘杆", "l-bend", "bent rod", "elbow"),
+        primary_method="直接调用 machining_cad.l_bent_rod(diameter, straight_length, bend_radius, horizontal_length) 或直杆 + 局部圆环体(Torus切片) + 水平圆柱精确切点融合",
+        fallback_method="在 Plane.XZ 构造直线+圆弧+直线的连续 Wire 路径，在起点法平面画 Circle(d/2) 执行 sweep()",
+        constraints=(
+            "弯头圆心高度 = 直杆结束高度 straight_length",
+            "90° 折弯后水平杆中心高度 = straight_length + bend_radius（精确切点连续，绝不错位）",
+            "弯头与两段直杆无缝融合为单一实体（solids=1）",
+        ),
+        code_hint="from machining_cad import l_bent_rod\npin = l_bent_rod(diameter=6.0, straight_length=64.0, bend_radius=4.0, horizontal_length=20.0)",
+    ),
+    ModelingStrategy(
+        id="helical_spring",
+        feature_name="螺旋弹簧",
+        keywords=("弹簧", "螺旋弹簧", "压簧", "拉簧", "spring", "helix", "coil"),
+        primary_method="使用 Helix(pitch, height, radius) 生成螺旋线路径，在路径起点法平面画圆执行 sweep(is_frenet=True)",
+        fallback_method="用参数化离散点构造 Spline 螺旋路径再扫掠，或分段环形等效压簧实体",
+        constraints=("丝径 < 节距避免自相交", "中径、节距、圈数与总高满足 height = pitch * turns"),
+    ),
+    ModelingStrategy(
+        id="counterbore_hole",
+        feature_name="沉头孔",
+        keywords=("沉头孔", "沉孔", "埋头孔", "counterbore", "countersink"),
+        primary_method="使用过孔圆柱 + 沉头圆柱组合 Mode.SUBTRACT（明确沉孔底面 Z 或沉孔深度，通孔上下各多伸 1mm）",
+        fallback_method="在顶面使用 CounterBoreHole(radius, counter_bore_radius, counter_bore_depth, depth)",
+        constraints=("过孔与沉孔严格同轴", "明确沉孔底面 Z 高度或深度，不随意使用默认深度覆盖图纸"),
+    ),
+    ModelingStrategy(
+        id="hole_array",
+        feature_name="阵列孔",
+        keywords=("阵列孔", "均布孔", "分布圆", "孔阵", "bolt circle", "pattern", "polar"),
+        primary_method="使用 PolarLocations(radius, count) 或 GridLocations(dx, dy, nx, ny) 定位后统一 Mode.SUBTRACT",
+        fallback_method="用显式坐标列表 for (x, y) in hole_coords: 循环执行 Cylinder(..., mode=Mode.SUBTRACT)",
+        constraints=("检查孔边到外缘与槽壁距离 >= 1.5mm，严禁切出残缺半圆孔"),
+    ),
+    ModelingStrategy(
+        id="rib_feature",
+        feature_name="加强筋",
+        keywords=("加强筋", "筋板", "肋板", "rib"),
+        primary_method="在法平面画三角轮廓（嵌入相邻壁面 0.5mm）双向拉伸 extrude(amount=t/2, both=True)",
+        fallback_method="直接调用 machining_cad.rib_plate(length, height, thickness, embed=0.5)",
+        constraints=("必须与两相邻壁面重叠 >= 0.5mm，绝不悬空分离"),
+    ),
+    ModelingStrategy(
+        id="sheet_metal_bend",
+        feature_name="等厚钣金折弯",
+        keywords=("钣金", "折弯", "折边", "u型架", "l型支架", "sheet metal", "bend"),
+        primary_method="在折弯侧面绘制等厚 U/L 形封闭截面（含内外同心圆弧 R_out = R_in + t）后沿宽度一次拉伸",
+        fallback_method="直板 + 局部圆弧过渡段重叠融合，再统一倒角",
+        constraints=("全段板厚恒定", "外圆角半径 = 内圆角半径 + 板厚"),
+    ),
+    ModelingStrategy(
+        id="u_bracket_cavity",
+        feature_name="U型主体与凹腔",
+        keywords=("u型", "u形", "支架", "橡胶模", "模具", "凹腔", "型腔", "u-shaped", "holder", "mold"),
+        primary_method="先整块拉伸外包矩形主体，再布尔切出中间 U 型开口槽与凹腔（天然保证单一实体 solids=1）",
+        fallback_method="分别构造左右翼臂与后横梁并确保相互重叠 >= 1.0mm 后布尔合并，再切除凹腔",
+        constraints=("严禁翼臂与横梁仅切线接触导致 3 个分离实体", "先做主体与大槽布尔，最后统一小圆角"),
+    ),
+]
+
+
+def retrieve_modeling_strategies(
+    prompt: str,
+    extracted_dims: dict[str, object] | None = None,
+    *,
+    prefer_fallback: bool = False,
+    max_items: int = 4,
+) -> tuple[str, list[str]]:
+    """根据用户描述与结构化特征分解，自动检索建模策略知识库。
+
+    - prefer_fallback=False（首次生成 / 局部修复）：输出优先建模策略与关键约束；
+    - prefer_fallback=True（同类错误二修切换策略）：输出备用建模策略，引导模型更换构造方法。
+    """
+    extra_tokens: list[str] = [prompt or ""]
+    if isinstance(extracted_dims, dict):
+        for feat in (extracted_dims.get("features") or []):
+            if isinstance(feat, dict):
+                extra_tokens.append(str(feat.get("feature_type") or ""))
+                extra_tokens.append(str(feat.get("name") or ""))
+                extra_tokens.append(str(feat.get("part") or ""))
+        if extracted_dims.get("holes"):
+            extra_tokens.append("沉头孔 阵列孔")
+    expanded = _normalize_query(" ".join(extra_tokens)).lower()
+
+    scored: list[tuple[int, int, ModelingStrategy]] = []
+    for idx, st in enumerate(_MODELING_STRATEGIES):
+        score = sum((2 if len(kw) >= 3 else 1) for kw in st.keywords if kw in expanded)
+        if score > 0:
+            scored.append((score, -idx, st))
+
+    if not scored:
+        return "", []
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    chosen = [item for _, _, item in scored[:max_items]]
+    names = [c.feature_name for c in chosen]
+
+    blocks: list[str] = []
+    for st in chosen:
+        c_lines = "\n".join(f"  {i + 1}. {c}" for i, c in enumerate(st.constraints))
+        if prefer_fallback:
+            block = (
+                f"【特征策略切换：{st.feature_name}】\n"
+                f"- 严禁重复此前失败的构造方式，请切换为【备用建模方法】：{st.fallback_method}\n"
+                f"- （原优先方法参考：{st.primary_method}）\n"
+                f"- 关键几何约束：\n{c_lines}"
+            )
+        else:
+            block = (
+                f"【特征建模策略：{st.feature_name}】\n"
+                f"- 优先建模方法：{st.primary_method}\n"
+                f"- 备用建模方法：{st.fallback_method}\n"
+                f"- 关键几何约束：\n{c_lines}"
+            )
+            if st.code_hint:
+                block += f"\n- 已验证代码参考：\n```python\n{st.code_hint}\n```"
+        blocks.append(block)
+
+    header = (
+        "## 建模策略切换指令（第二次自动修复 · 改用备用几何构造方法）\n"
+        if prefer_fallback
+        else "## 自动匹配的几何特征建模策略（请严格优先遵循）\n"
+    )
+    return header + "\n\n".join(blocks), names

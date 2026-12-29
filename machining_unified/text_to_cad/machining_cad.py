@@ -622,17 +622,98 @@ def cut_clearance(host: Any, cutter: Any, clearance: float = 0.2) -> Any:
     return result
 
 
+def split_sleeve(
+    outer_diameter: float = 16.0,
+    inner_diameter: float = 12.0,
+    length: float = 18.0,
+    opening_angle_deg: float = 60.0,
+) -> Part:
+    """生成同轴等厚开口卷筒 / 开口卡环（扇形圆柱布尔切除，严格保证有效非零实体，底面位于 Z=0）。"""
+    od = max(2.0, float(outer_diameter))
+    id_val = max(0.5, min(float(inner_diameter), od - 0.6))
+    h = max(0.5, float(length))
+    ang = max(5.0, min(300.0, float(opening_angle_deg)))
+
+    r_out = od / 2.0
+    r_in = id_val / 2.0
+    half_rad = math.radians(ang / 2.0)
+    cut_r = r_out * 2.5
+
+    # 构造以 +X 方向为对称轴的扇形切除楔体（覆盖 opening_angle_deg）
+    # 分多段逼近保证大开口角（> 120°）也能精确切除
+    n_seg = max(2, int(math.ceil(ang / 30.0)))
+    pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    for i in range(n_seg + 1):
+        theta = -half_rad + (2.0 * half_rad) * (i / n_seg)
+        pts.append((cut_r * math.cos(theta), cut_r * math.sin(theta)))
+
+    with BuildPart() as part:
+        Cylinder(radius=r_out, height=h, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        with Locations((0.0, 0.0, -1.0)):
+            Cylinder(
+                radius=r_in,
+                height=h + 2.0,
+                align=(Align.CENTER, Align.CENTER, Align.MIN),
+                mode=Mode.SUBTRACT,
+            )
+        with BuildSketch(Plane.XY.offset(-1.0)):
+            with BuildLine():
+                Polyline(*pts, close=True)
+            make_face()
+        extrude(amount=h + 2.0, mode=Mode.SUBTRACT)
+
+    return part.part
+
+
+def l_bent_rod(
+    diameter: float = 6.0,
+    straight_length: float = 64.0,
+    bend_radius: float = 4.0,
+    horizontal_length: float = 20.0,
+) -> Part:
+    """生成精确 90° L 形弯杆（解析圆柱 + 90° 圆环体弯头 + 水平圆柱精准切点融合）。
+
+    几何关系严格满足：
+    - 竖直直杆：沿 Z 轴从 Z=0 到 Z=straight_length，轴心 (0, 0, z)；
+    - 90° 圆环弯头：弯曲半径 bend_radius，圆心 (bend_radius, 0, straight_length)；
+    - 水平直杆：沿 +X 方向从 X=bend_radius 到 X=bend_radius+horizontal_length，轴心高度 Z = straight_length + bend_radius。
+    """
+    from build123d import Circle, Pos, Rot, revolve
+
+    d = max(0.5, float(diameter))
+    r_rod = d / 2.0
+    h_straight = max(1.0, float(straight_length))
+    # 弯曲中心线半径须大于杆半径，防止内侧自相交
+    r_bend = max(r_rod + 0.3, float(bend_radius))
+    l_horiz = max(1.0, float(horizontal_length))
+
+    with BuildPart() as part:
+        # 1. 竖直直杆（Z: 0 -> h_straight）
+        Cylinder(radius=r_rod, height=h_straight, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        # 2. 90° 解析圆环弯头（将 Z=h_straight 处的圆绕轴 (bend_radius, 0, h_straight) 沿 +Y 方向旋转 90°）
+        with BuildSketch(Plane.XY.offset(h_straight)):
+            Circle(r_rod)
+        revolve(axis=Axis((r_bend, 0.0, h_straight), (0.0, 1.0, 0.0)), revolution_arc=90.0)
+        # 3. 水平直杆（X: r_bend -> r_bend + l_horiz，中心高度 Z = h_straight + r_bend）
+        with Locations(Pos(r_bend, 0.0, h_straight + r_bend) * Rot(0.0, 90.0, 0.0)):
+            Cylinder(radius=r_rod, height=l_horiz, align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+    return part.part
+
+
 __all__ = [
     "GB_BEARINGS",
     "GB_METRIC_BOLTS",
     "cut_clearance",
     "gb_flange",
     "heatsink_base",
+    "l_bent_rod",
     "lookup_bearing",
     "lookup_metric_bolt",
     "metric_bolt_pattern_plate",
     "pillow_block_housing",
     "rib_plate",
+    "split_sleeve",
     "spur_gear",
     "stepped_shaft_with_keyway",
     "t_slot_profile",

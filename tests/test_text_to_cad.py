@@ -1863,3 +1863,152 @@ def test_review_p1_p2_geometry_edge_cases_and_pdf_bounds() -> None:
     assert len(d_pdf["skipped_pages"]) == 1
     assert d_pdf["skipped_pages"][0]["included_pages"] == [1, 2, 3, 4]
     assert d_pdf["skipped_pages"][0]["skipped_pages"] == [5]
+
+
+def test_modeling_strategy_kb_and_new_primitives() -> None:
+    """核心优化 1 回归：建模策略知识库自动检索（优先/备用切换）以及 split_sleeve / l_bent_rod 原语几何验证。"""
+    import math
+    from machining_unified.text_to_cad.standards_kb import retrieve_modeling_strategies
+
+    ctx_pri, names_pri = retrieve_modeling_strategies("带开口卷筒和L形弯杆的弹簧销装配体", prefer_fallback=False)
+    assert "开口卷筒 / 开口卡环" in names_pri
+    assert "L形弯杆 / 折弯销" in names_pri
+    assert "优先建模方法" in ctx_pri
+
+    ctx_fb, names_fb = retrieve_modeling_strategies("带开口卷筒和L形弯杆的弹簧销装配体", prefer_fallback=True)
+    assert names_fb == names_pri
+    assert "备用建模方法" in ctx_fb
+
+    # 验证 split_sleeve 开口卷筒生成有效单实体且体积严格等于 300/360 环形柱体
+    sleeve_code = (
+        "from machining_cad import split_sleeve\n"
+        "def build(params):\n"
+        "    return split_sleeve(outer_diameter=16.0, inner_diameter=12.0, length=18.0, opening_angle_deg=60.0)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        rs = execute_cad_script(sleeve_code, Path(tmp) / "sleeve", use_cache=False, preview_only=True)
+        assert rs.ok, rs.error
+        assert rs.metrics["solids"] == 1
+        assert rs.metrics["is_valid"] is True
+        expected_vol = math.pi * (8.0**2 - 6.0**2) * 18.0 * (300.0 / 360.0)
+        assert abs(rs.metrics["volume_mm3"] - expected_vol) / expected_vol < 0.02
+
+    # 验证 l_bent_rod 90° L 形弯杆切点与中心高度精确性（直段 64 + 弯半径 4 = 水平段中心 68mm）
+    rod_code = (
+        "from machining_cad import l_bent_rod\n"
+        "def build(params):\n"
+        "    return l_bent_rod(diameter=6.0, straight_length=64.0, bend_radius=4.0, horizontal_length=20.0)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        rr = execute_cad_script(rod_code, Path(tmp) / "rod", use_cache=False, preview_only=True)
+        assert rr.ok, rr.error
+        assert rr.metrics["solids"] == 1
+        assert rr.metrics["is_valid"] is True
+        audit = rr.metrics.get("geometry_audit") or {}
+        toruses = audit.get("torus_summary") or []
+        assert any(
+            abs(float(t.get("major_radius_mm") or 0) - 4.0) < 0.2
+            and abs(float((t.get("center") or [0, 0, 0])[2]) - 64.0) < 0.3
+            for t in toruses
+        ), toruses
+
+
+def test_error_classification_and_two_stage_strategy_switch() -> None:
+    """核心优化 2 回归：错误根因分类准确，第一次局部修复失败后第二次自动切换备用建模策略。"""
+    from machining_unified.text_to_cad.service import classify_cad_error
+
+    assert classify_cad_error("Python 语法错误（第 10 行）：'(' was never closed")["category"] == "syntax_error"
+    assert classify_cad_error("AttributeError: object has no attribute 'workplane'")["category"] == "api_error"
+    assert classify_cad_error("生成的几何体不包含有效封闭实体（solids=0）")["category"] == "zero_volume_error"
+    assert classify_cad_error("检测到生成的模型包含 3 个分离的悬空实体")["category"] == "detached_or_missing_part"
+    assert classify_cad_error("弯头半径或圆心高度不符")["category"] == "coordinate_error"
+    assert classify_cad_error("外包尺寸与图纸标注不符")["category"] == "dimension_error"
+
+    client = TestClient(app, headers={"X-Forwarded-For": "10.99.0.3"})
+    detached_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Compound(children=[Box(20, 20, 10), Pos(50, 0, 0) * Box(10, 10, 10)])\n"
+    )
+    fixed_code = "from build123d import *\ndef build(params):\n    return Box(40, 20, 10)\n"
+    repair_calls: list[dict] = []
+
+    def _fake_repair(**kwargs):
+        repair_calls.append(kwargs)
+        if len(repair_calls) == 1:
+            return ("局部修复仍分离", detached_code)
+        return ("切换整块切槽策略成功", fixed_code)
+
+    with (
+        patch("machining_unified.text_to_cad.service.get_vlm_status", return_value={"configured": False, "model": None}),
+        patch(
+            "machining_unified.text_to_cad.service.generate_cad_code",
+            return_value=("初版U型支架", detached_code, "deepseek-chat", [], {"prompt": 20, "completion": 20}),
+        ),
+        patch("machining_unified.text_to_cad.service.repair_cad_code", side_effect=_fake_repair),
+    ):
+        r = client.post("/api/text-to-cad/generate", json={"prompt": "生成一个单件U型支架"})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        try:
+            assert d["error"] is None
+            assert d["attempts"] == 3
+            assert len(repair_calls) == 2
+            # 第 1 次修复：局部定向修复
+            assert repair_calls[0]["repair_mode"] == "local_fix"
+            assert "detached_or_missing_part" in repair_calls[0]["error_category"]
+            # 第 2 次修复：同类断体故障持续，自动切换备用建模策略并注入备用策略文本
+            assert repair_calls[1]["repair_mode"] == "switch_strategy"
+            assert "备用建模方法" in repair_calls[1]["strategy_context"]
+        finally:
+            client.delete(f"/api/text-to-cad/sessions/{d['session_id']}")
+
+
+def test_feature_level_bend_relation_and_missing_part_verification() -> None:
+    """核心优化 3 回归：L 形弯杆切点/圆心/水平段中心高度独立几何关系验收，以及装配体缺件拦截。"""
+    from machining_unified.text_to_cad.drawing_vision import verify_metrics_against_spec_detailed
+
+    spec_bend = {
+        "features": [
+            {
+                "feature_type": "bend",
+                "part": "pin",
+                "radius": 4.0,
+                "angle_deg": 90.0,
+                "start_tangent_z": 64.0,
+                "center_z": 64.0,
+                "end_tangent_z": 68.0,
+                "source": "drawing_annotation",
+            }
+        ]
+    }
+
+    ok_rod = (
+        "from machining_cad import l_bent_rod\n"
+        "def build(params):\n"
+        "    return l_bent_rod(diameter=6.0, straight_length=64.0, bend_radius=4.0, horizontal_length=20.0)\n"
+    )
+    bad_rod = (
+        "from machining_cad import l_bent_rod\n"
+        "def build(params):\n"
+        "    return l_bent_rod(diameter=6.0, straight_length=58.0, bend_radius=4.0, horizontal_length=20.0)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        r_ok = execute_cad_script(ok_rod, Path(tmp) / "rod_ok", use_cache=False, preview_only=True)
+        assert r_ok.ok, r_ok.error
+        v_ok = verify_metrics_against_spec_detailed(r_ok.metrics, spec_bend)
+        assert v_ok["issues"] == [], v_ok
+        assert len(v_ok["passed"]) >= 2
+
+        r_bad = execute_cad_script(bad_rod, Path(tmp) / "rod_bad", use_cache=False, preview_only=True)
+        assert r_bad.ok, r_bad.error
+        v_bad = verify_metrics_against_spec_detailed(r_bad.metrics, spec_bend)
+        assert any("弯头半径或圆心高度" in x for x in v_bad["issues"]), v_bad
+        assert any("水平杆中心高度" in x for x in v_bad["issues"]), v_bad
+
+    # 装配体零件数量不足拦截（要求 5 个零件，实测仅 3 个）
+    v_parts = verify_metrics_against_spec_detailed(
+        {"solids": 3, "bbox_mm": {"x": 50, "y": 30, "z": 70}},
+        {"parts": ["销杆", "支架", "卡环", "弹簧", "圆片"]},
+    )
+    assert any("零件数量不足" in x for x in v_parts["issues"]), v_parts

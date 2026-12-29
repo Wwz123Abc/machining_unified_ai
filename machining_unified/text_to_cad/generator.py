@@ -22,7 +22,10 @@ from openai import OpenAI
 
 from machining_unified.config.paths import PROJECT_ROOT
 from machining_unified.text_to_cad.drawing_vision import format_extracted_dims_for_prompt
-from machining_unified.text_to_cad.standards_kb import retrieve_engineering_context
+from machining_unified.text_to_cad.standards_kb import (
+    retrieve_engineering_context,
+    retrieve_modeling_strategies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +46,8 @@ _SYSTEM_PROMPT = """你是一位精通机械工程设计与 Python `build123d`�
    - `metric_bolt_pattern_plate(length, width, thickness, bolt_spec="M8", hole_type="counterbore", corner_radius=8.0, margin=15.0, center_hole_diameter=0.0)` — 国标螺栓底板
    - `pillow_block_housing(bearing_code="6205", base_length=140.0, base_width=42.0, base_height=16.0, center_height=55.0, wall_thickness=14.0, mount_bolt="M10")` — 国标轴承座
    - `stepped_shaft_with_keyway(sections=[(d1,l1),(d2,l2)...], keyway_section=0, keyway_width=8.0, keyway_depth=4.0, relief_groove=True, end_chamfer=1.5)` — 带退刀槽阶梯轴
+   - `split_sleeve(outer_diameter, inner_diameter, length, opening_angle_deg=60.0)` — 开口卷筒/开口卡环（扇形布尔切除，保证等厚同轴与非零体积）
+   - `l_bent_rod(diameter, straight_length, bend_radius, horizontal_length)` — 90° L 形弯杆（精确切点连续，水平段中心高 = straight_length + bend_radius）
    - `cut_clearance(host, cutter, clearance=0.2)` — **装配体防穿模神器**：将插入件（销轴、螺栓、齿轮、滑块等，支持多实体）各自绕自身中心微扩 `clearance` mm 后从宿主零件中自动扣除避让孔/槽，数学上保证 0 穿模！
 3. **声明式参数 `PARAMS`**：在脚本顶部定义 `PARAMS` 字典，列出所有关键尺寸参数（单位统一为毫米 `mm`），格式如下：
    ```python
@@ -410,10 +415,18 @@ def generate_cad_code(
     """根据用户自然语言与上下文生成/修改参数化 build123d 代码，返回 (说明, 代码, 实际模型 ID, 国标标签, token统计)。"""
     cfg = resolve_model_config(model_id)
     kb_context, kb_tags = retrieve_engineering_context(prompt)
+    strategy_context, strategy_tags = retrieve_modeling_strategies(
+        prompt,
+        extracted_dims=extracted_dims,
+        prefer_fallback=False,
+    )
 
     system_text = _SYSTEM_PROMPT
     if kb_context:
-        system_text = f"{_SYSTEM_PROMPT}\n\n## 自动检索到的工程标准与参考代码\n{kb_context}"
+        system_text = f"{system_text}\n\n## 自动检索到的工程标准与参考代码\n{kb_context}"
+    if strategy_context:
+        system_text = f"{system_text}\n\n{strategy_context}"
+    merged_tags = list(dict.fromkeys([*kb_tags, *(f"策略:{t}" for t in strategy_tags)]))[:8]
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_text}]
     for msg in (history or [])[-12:]:
@@ -438,7 +451,7 @@ def generate_cad_code(
     summary, code = extract_python_code(reply)
     if not code:
         raise RuntimeError(f"模型未返回有效的 Python 建模代码：{reply[:300]}")
-    return summary or "已生成参数化 CAD 模型。", code, cfg.id, kb_tags, {"prompt": p_tok, "completion": c_tok}
+    return summary or "已生成参数化 CAD 模型。", code, cfg.id, merged_tags, {"prompt": p_tok, "completion": c_tok}
 
 
 def repair_cad_code(
@@ -448,18 +461,43 @@ def repair_cad_code(
     tb: str,
     model_id: str | None = None,
     extracted_dims: dict[str, Any] | None = None,
+    *,
+    error_category: str | None = None,
+    repair_mode: str = "local_fix",
+    repair_guidance: str = "",
+    strategy_context: str = "",
 ) -> tuple[str, str]:
-    """将沙箱执行错误反馈给 LLM，请求自愈修复代码（保留图纸结构化尺寸硬约束）。"""
+    """将沙箱执行错误反馈给 LLM，按错误分类执行「局部定向修复」或「切换备用建模策略」自愈。"""
     cfg = resolve_model_config(model_id)
     dims_block = format_extracted_dims_for_prompt(extracted_dims)
     req_content = f"用户需求：{original_prompt}"
     if dims_block:
         req_content = f"{req_content}\n\n{dims_block}"
+
+    fix_body = _FIX_PROMPT_TEMPLATE.format(error=error, traceback=tb[-2000:])
+    diag_lines: list[str] = []
+    if error_category:
+        diag_lines.append(f"- 错误根因分类：{error_category}")
+    if repair_mode == "switch_strategy":
+        diag_lines.append(
+            "- 修复模式：**切换备用建模策略**（上一次局部修复未能解决同类几何/构造问题，请放弃原有失败构造方法，改用下方备用建模方法重写故障特征；装配体中未出错的零件子函数请保持不变）。"
+        )
+    else:
+        diag_lines.append(
+            "- 修复模式：**局部定向修复**（优先精准修正报错对应的局部特征或零件函数，避免改动已正确构建的其他零件）。"
+        )
+    if repair_guidance:
+        diag_lines.append(f"- 针对性修复指引：{repair_guidance}")
+    if diag_lines:
+        fix_body = f"{fix_body}\n\n【自动错误诊断与修复策略】\n" + "\n".join(diag_lines)
+    if strategy_context:
+        fix_body = f"{fix_body}\n\n{strategy_context}"
+
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": req_content},
         {"role": "assistant", "content": f"```python\n{failed_code}\n```"},
-        {"role": "user", "content": _FIX_PROMPT_TEMPLATE.format(error=error, traceback=tb[-2000:])},
+        {"role": "user", "content": fix_body},
     ]
     reply, _, _ = _invoke_chat(cfg, messages, temperature=0.1)
     summary, code = extract_python_code(reply)

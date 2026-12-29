@@ -103,6 +103,19 @@ _DRAWING_EXTRACTION_SYSTEM_PROMPT = """你是一位资深的机械设计工程�
         "requires_confirmation": false
       }
     ],
+    "features": [
+      {
+        "feature_type": "bend | cylinder | cone | split_sleeve | ring_groove | spring",
+        "part": "零件名",
+        "radius": 4.0,
+        "angle_deg": 90.0,
+        "start_tangent_z": 64.0,
+        "center_z": 64.0,
+        "end_tangent_z": 68.0,
+        "source": "drawing_annotation",
+        "requires_confirmation": false
+      }
+    ],
     "uncertain_features": ["未明确标注的特征或视角遮挡区域"],
     "missing_dimensions": ["图纸缺失的关键尺寸名称"]
   },
@@ -895,6 +908,104 @@ def verify_metrics_against_spec_detailed(
                 )
             else:
                 passed.append(f"平台高度 Z={t_z:g}mm 符合")
+
+    # 4. 零件级几何特征与空间关系核验（弯头切点/中心高度、圆柱特征、圆锥特征、装配体零件数）
+    cyls_summary = audit.get("cylinders_summary") or []
+    torus_summary = audit.get("torus_summary") or []
+    cones_summary = audit.get("cones_summary") or []
+    target_features = extracted_dims.get("features") or []
+    if isinstance(target_features, list) and target_features:
+        for idx, feat in enumerate(target_features, start=1):
+            if not isinstance(feat, dict):
+                continue
+            ftype = str(feat.get("feature_type") or "").strip().lower()
+            if not ftype:
+                continue
+            if not _is_high_confidence(feat):
+                unverified.append(f"特征 #{idx}（{ftype}）未标记高置信度来源（待确认），未执行硬性拦截")
+                continue
+
+            if ftype == "bend":
+                # 弯杆/弯头几何关系核验：圆环面弯曲半径、圆心高度 center_z、以及 90° 弯后水平圆柱中心高度 end_tangent_z
+                t_r = float(feat["radius"]) if feat.get("radius") is not None else None
+                t_cz = float(feat["center_z"]) if feat.get("center_z") is not None else (
+                    float(feat["start_tangent_z"]) if feat.get("start_tangent_z") is not None else None
+                )
+                t_end_z = float(feat["end_tangent_z"]) if feat.get("end_tangent_z") is not None else (
+                    (t_cz + t_r) if (t_cz is not None and t_r is not None) else None
+                )
+                if not torus_summary:
+                    issues.append(f"弯头特征缺失（特征 #{idx}）：图纸要求弯曲特征，但 OCCT 未测得圆环过渡面。")
+                else:
+                    matched_torus = False
+                    for tor in torus_summary:
+                        if not isinstance(tor, dict):
+                            continue
+                        mr = tor.get("major_radius_mm")
+                        tc = tor.get("center") or []
+                        r_ok = (t_r is None) or (mr is not None and abs(float(mr) - t_r) <= max(0.5, 0.1 * t_r))
+                        z_ok = (t_cz is None) or (len(tc) == 3 and abs(float(tc[2]) - t_cz) <= 0.8)
+                        if r_ok and z_ok:
+                            matched_torus = True
+                            break
+                    if not matched_torus:
+                        actual_t = [
+                            f"R={t.get('major_radius_mm')}@Z={t.get('center', [None, None, None])[2]}"
+                            for t in torus_summary[:3]
+                        ]
+                        issues.append(
+                            f"弯头半径或圆心高度不符（特征 #{idx}）：要求 R={t_r}mm、圆心 Z={t_cz}mm，"
+                            f"OCCT 实测圆环面为 {actual_t}，请修正弯头切点与圆心坐标。"
+                        )
+                    else:
+                        passed.append(f"弯头圆环面（R={t_r}mm, 圆心 Z={t_cz}mm）符合")
+
+                if t_end_z is not None and cyls_summary:
+                    horiz_cyls = [
+                        c for c in cyls_summary
+                        if isinstance(c, dict)
+                        and isinstance(c.get("axis"), list)
+                        and len(c["axis"]) == 3
+                        and abs(float(c["axis"][2])) < 0.2
+                    ]
+                    if not horiz_cyls:
+                        issues.append(
+                            f"弯后水平圆柱段缺失（特征 #{idx}）：要求水平段中心高度 Z={t_end_z:g}mm，但 OCCT 未测得水平圆柱段。"
+                        )
+                    elif not any(abs(float(c["center"][2]) - t_end_z) <= 0.8 for c in horiz_cyls if len(c.get("center") or []) == 3):
+                        got_zs = [c["center"][2] for c in horiz_cyls[:3] if len(c.get("center") or []) == 3]
+                        issues.append(
+                            f"弯后水平杆中心高度不符（特征 #{idx}）：要求水平段中心 Z={t_end_z:g}mm（直段+弯半径），"
+                            f"OCCT 实测水平圆柱中心 Z={got_zs}，请修正弯头连接切点。"
+                        )
+                    else:
+                        passed.append(f"弯后水平段中心高度 Z={t_end_z:g}mm 符合")
+
+            elif ftype in ("cylinder", "pin", "rod"):
+                t_dia = float(feat["diameter"]) if feat.get("diameter") is not None else None
+                if t_dia is not None and cyls_summary:
+                    if not any(abs(float(c.get("diameter_mm") or 0.0) - t_dia) <= 0.4 for c in cyls_summary):
+                        issues.append(f"圆柱特征直径不符（特征 #{idx}）：要求 Ø{t_dia:g}mm，OCCT 未测得匹配圆柱面。")
+                    else:
+                        passed.append(f"圆柱特征 Ø{t_dia:g}mm 符合")
+                else:
+                    unverified.append(f"圆柱特征 #{idx} 缺少直径目标或实测圆柱数据，未核验")
+
+            elif ftype == "cone":
+                if not cones_summary:
+                    issues.append(f"圆锥特征缺失（特征 #{idx}）：图纸要求锥形轴端/圆锥面，但 OCCT 未测得圆锥面。")
+                else:
+                    passed.append(f"圆锥特征 #{idx} 存在且已测得")
+
+    target_parts = extracted_dims.get("parts")
+    if isinstance(target_parts, list) and len(target_parts) >= 2:
+        solids_cnt = int(metrics.get("solids") or 0)
+        if solids_cnt < len(target_parts):
+            issues.append(
+                f"装配体零件数量不足：图纸分解包含 {len(target_parts)} 个独立零件，但 OCCT 仅测得 {solids_cnt} 个实体，请定位缺失零件并补建。"
+            )
+        else:
+            passed.append(f"装配体零件数符合（实测 {solids_cnt} 个实体）")
 
     return {"passed": passed, "issues": issues, "unverified": unverified}
 

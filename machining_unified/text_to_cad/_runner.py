@@ -349,11 +349,14 @@ def _detect_assembly_interferences(
 
 
 def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
-    """基于最终 B-Rep 实体提取结构化几何审图事实：按直径聚合的精确孔表、残缺圆柱孔、正反面 Z 分层。"""
+    """基于最终 B-Rep 实体提取结构化几何审图事实：孔表、残缺孔、Z 分层、圆柱/圆环弯头/圆锥特征。"""
     facts: dict[str, Any] = {
         "hole_summary": [],
         "partial_holes": [],
         "z_face_layers": [],
+        "cylinders_summary": [],
+        "torus_summary": [],
+        "cones_summary": [],
     }
     try:
         from collections import defaultdict
@@ -464,6 +467,85 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                 }
             )
         facts["partial_holes"] = partial_holes[:12]
+
+        # 3. 通用圆柱面（含水平/竖直轴，供弯杆水平段中心高度、销轴、套筒验收）、圆环弯头面与圆锥面提取
+        cyls_all: list[dict[str, Any]] = []
+        toruses: list[dict[str, Any]] = []
+        cones: list[dict[str, Any]] = []
+        for face in list(shape.faces())[:400]:
+            gt = face.geom_type
+            try:
+                fbb = face.bounding_box()
+                fc = fbb.center()
+                area = round(float(getattr(face, "area", 0.0) or 0.0), 2)
+                if gt == GeomType.CYLINDER:
+                    r = float(getattr(face, "radius", 0.0) or 0.0)
+                    if r <= 0.25 or area < 2.0:
+                        continue
+                    ax = getattr(face, "axis_of_rotation", None)
+                    adir = ax.direction if ax is not None else None
+                    dx = round(float(adir.X), 3) if adir is not None else 0.0
+                    dy = round(float(adir.Y), 3) if adir is not None else 0.0
+                    dz = round(float(adir.Z), 3) if adir is not None else 0.0
+                    # 计算沿轴向近似长度
+                    span_x = float(fbb.max.X - fbb.min.X)
+                    span_y = float(fbb.max.Y - fbb.min.Y)
+                    span_z = float(fbb.max.Z - fbb.min.Z)
+                    span = abs(dx) * span_x + abs(dy) * span_y + abs(dz) * span_z
+                    # 取轴线位置作为真实中心（避免半圆柱面 bbox 中心偏移）
+                    apos = ax.position if ax is not None else fc
+                    axis_center_z = float(apos.Z) if abs(dz) < 0.2 else float(fc.Z)
+                    cyls_all.append(
+                        {
+                            "diameter_mm": round(r * 2.0, 2),
+                            "axis": [dx, dy, dz],
+                            "center": [round(float(fc.X), 2), round(float(fc.Y), 2), round(axis_center_z, 2)],
+                            "span_mm": round(span, 2),
+                            "z_range": [round(float(fbb.min.Z), 2), round(float(fbb.max.Z), 2)],
+                            "area_mm2": area,
+                        }
+                    )
+                elif gt == GeomType.TORUS and area >= 1.0:
+                    major_r = None
+                    minor_r = None
+                    t_center = [round(float(fc.X), 2), round(float(fc.Y), 2), round(float(fc.Z), 2)]
+                    try:
+                        from nanocct.BRepAdaptor import BRepAdaptor_Surface
+
+                        surf = BRepAdaptor_Surface(face.wrapped)
+                        tor = surf.Torus()
+                        major_r = round(float(tor.MajorRadius()), 2)
+                        minor_r = round(float(tor.MinorRadius()), 2)
+                        loc = tor.Location()
+                        t_center = [round(float(loc.X()), 2), round(float(loc.Y()), 2), round(float(loc.Z()), 2)]
+                    except Exception:
+                        pass
+                    toruses.append(
+                        {
+                            "major_radius_mm": major_r,
+                            "minor_radius_mm": minor_r,
+                            "center": t_center,
+                            "z_range": [round(float(fbb.min.Z), 2), round(float(fbb.max.Z), 2)],
+                            "area_mm2": area,
+                        }
+                    )
+                elif gt == GeomType.CONE and area >= 1.0:
+                    cones.append(
+                        {
+                            "center": [round(float(fc.X), 2), round(float(fc.Y), 2), round(float(fc.Z), 2)],
+                            "z_range": [round(float(fbb.min.Z), 2), round(float(fbb.max.Z), 2)],
+                            "area_mm2": area,
+                        }
+                    )
+            except Exception:
+                continue
+
+        cyls_all.sort(key=lambda x: x["area_mm2"], reverse=True)
+        toruses.sort(key=lambda x: x["area_mm2"], reverse=True)
+        cones.sort(key=lambda x: x["area_mm2"], reverse=True)
+        facts["cylinders_summary"] = cyls_all[:24]
+        facts["torus_summary"] = toruses[:12]
+        facts["cones_summary"] = cones[:12]
     except Exception:
         pass
     return facts

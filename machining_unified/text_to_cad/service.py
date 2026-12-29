@@ -50,6 +50,7 @@ from machining_unified.text_to_cad.sandbox import (
     export_dxf_on_demand,
     render_inspection_png_on_demand,
 )
+from machining_unified.text_to_cad.standards_kb import retrieve_modeling_strategies
 from machining_unified.text_to_cad.telemetry import record_audit_event, summarize_metrics
 from machining_unified.text_to_cad.templates import get_template, list_templates
 from machining_unified.text_to_cad.visual_critic import critique_four_view_png, get_vlm_status
@@ -614,6 +615,70 @@ def _keep_matching_visual_audit(
     return existing_audit
 
 
+def classify_cad_error(error: str, tb: str = "") -> dict[str, str]:
+    """对建模/核验失败进行根因分类，指导第一次局部修复与第二次备用策略切换。"""
+    combined = f"{error or ''}\n{tb or ''}".lower()
+    if any(k in combined for k in ("syntaxerror", "语法错误", "was never closed", "indentationerror", "invalid character")):
+        return {
+            "category": "syntax_error",
+            "label": "Python 语法错误",
+            "guidance": "修正括号闭合、缩进或全角标点语法错误，确保代码精简完整（建议 120 行以内）。",
+        }
+    if any(k in combined for k in ("attributeerror", "typeerror", "nameerror", "no attribute", "unexpected keyword", "workplane")):
+        return {
+            "category": "api_error",
+            "label": "build123d API 错误",
+            "guidance": "修正错误的 API 名称或参数签名（严禁混用 CadQuery 语法，优先使用 build123d 0.15 标准原语或 machining_cad 函数）。",
+        }
+    if any(k in combined for k in ("fillet", "chamfer", "倒角", "圆角", "chfi3d")):
+        return {
+            "category": "fillet_error",
+            "label": "圆角/倒角失败",
+            "guidance": "严格按「主体 → 布尔开孔 → 最后倒角」顺序，用空间坐标/几何类型筛选边，避免对相切退化边倒圆角。",
+        }
+    if any(k in combined for k in ("sweep", "loft", "pipe", "扫掠", "放样", "helix")):
+        return {
+            "category": "sweep_error",
+            "label": "扫掠/放样失败",
+            "guidance": "检查扫掠路径连续性与截面法平面方向；若仍失败，改用分段基础实体融合（如直杆+圆环体切片或 machining_cad.l_bent_rod）。",
+        }
+    if any(k in combined for k in ("solids=0", "零体积", "null shape", "empty", "不包含有效封闭实体")):
+        return {
+            "category": "zero_volume_error",
+            "label": "零体积实体",
+            "guidance": "检查草图闭合性、旋转平面与布尔切除顺序，避免切空主体；开口卷筒/卡环请改用扇形圆柱布尔切除或 machining_cad.split_sleeve。",
+        }
+    if any(k in combined for k in ("分离的悬空实体", "缺失", "零件数量不足")):
+        return {
+            "category": "detached_or_missing_part",
+            "label": "实体分离/零件缺失",
+            "guidance": "确保单零件各子特征至少重叠 0.5mm 融合（优先整块拉伸再切槽）；装配体请核对是否遗漏零件。",
+        }
+    if any(k in combined for k in ("弯头", "切点", "中心高度", "穿模干涉", "重叠", "坐标")):
+        return {
+            "category": "coordinate_error",
+            "label": "空间坐标/连接关系错误",
+            "guidance": "重新核对基准原点、弯头圆心与切点高度公式（水平段中心 = 直段高 + 弯半径），装配干涉处调用 cut_clearance 扣除避让。",
+        }
+    if any(k in combined for k in ("外包尺寸", "总高度", "孔数量", "沉孔", "盲孔深度", "平台高度", "直径", "图纸结构化尺寸")):
+        return {
+            "category": "dimension_error",
+            "label": "尺寸/特征核验偏差",
+            "guidance": "逐项核对 PARAMS 默认值与 Z 基准拉伸高度，确保最终 OCCT 实测尺寸、台阶高度与孔特征严格匹配图纸目标。",
+        }
+    if any(k in combined for k in ("std_fail", "stdfail_notdone", "brep", "boolean", "有效性检验", "布尔")):
+        return {
+            "category": "boolean_error",
+            "label": "布尔运算失败",
+            "guidance": "调整布尔顺序，通孔/切槽工具体上下各多伸 1.0mm 避开共面奇异，或切换备用几何构造方法。",
+        }
+    return {
+        "category": "visual_structure_error",
+        "label": "局部结构/视觉审图偏差",
+        "guidance": "对照参考工程图与 OCCT 实测差异，仅定向修正存在结构偏差的特征或子零件函数。",
+    }
+
+
 def _run_generate_repair_loop(
     *,
     session_id: str,
@@ -641,6 +706,7 @@ def _run_generate_repair_loop(
     repair_notes: list[str] = []
     visual_audit: dict[str, Any] | None = None
     final_defect: str | None = None
+    prev_error_category: str | None = None
 
     while True:
         visual_audit = None
@@ -696,11 +762,41 @@ def _run_generate_repair_loop(
 
         err_reason = final_defect or run.error or "未知几何错误"
         tb_text = run.traceback or err_reason
+        err_diag = classify_cad_error(err_reason, tb_text)
+        err_cat = err_diag["category"]
+        # 第一次修复优先局部修正；第二次修复若同类错误持续或属几何/布尔/零体积/扫掠/断体故障，则切换备用建模策略
+        switch_categories = {
+            "boolean_error",
+            "zero_volume_error",
+            "sweep_error",
+            "detached_or_missing_part",
+            "fillet_error",
+            "coordinate_error",
+        }
+        use_switch = attempts >= 2 and (err_cat == prev_error_category or err_cat in switch_categories)
+        repair_mode = "switch_strategy" if use_switch else "local_fix"
+        strategy_ctx = ""
+        if use_switch:
+            strategy_ctx, _ = retrieve_modeling_strategies(
+                clean_prompt,
+                extracted_dims=extracted_dims,
+                prefer_fallback=True,
+            )
+        prev_error_category = err_cat
+
         logger.info(
             "Text-to-CAD 触发自动几何纠错",
-            extra={"session_id": session_id, "attempt": attempts, "model_id": used_model_id, "error": err_reason},
+            extra={
+                "session_id": session_id,
+                "attempt": attempts,
+                "model_id": used_model_id,
+                "error_category": err_cat,
+                "repair_mode": repair_mode,
+                "error": err_reason,
+            },
         )
-        notify("repair", f"检测到几何/编译问题，正在进行第 {attempts} 次自动纠错...")
+        mode_label = "切换备用建模策略" if use_switch else "局部定向修复"
+        notify("repair", f"检测到{err_diag['label']}，正在进行第 {attempts} 次自动纠错（{mode_label}）...")
         attempts += 1
         try:
             fix_summary, fixed_code = repair_cad_code(
@@ -710,6 +806,10 @@ def _run_generate_repair_loop(
                 tb=tb_text,
                 model_id=used_model_id,
                 extracted_dims=extracted_dims,
+                error_category=f"{err_cat} ({err_diag['label']})",
+                repair_mode=repair_mode,
+                repair_guidance=err_diag["guidance"],
+                strategy_context=strategy_ctx,
             )
             code = fixed_code
             repair_notes.append(fix_summary)
