@@ -2566,3 +2566,171 @@ def test_p1_2_unified_feature_view_and_structured_diagnostics_legacy_compat() ->
     assert diag_by_id["hole_1"]["status"] == "fail" and diag_by_id["hole_1"]["delta"] == 1.0
     assert diag_by_id["platform_1"]["status"] == "pass"
     assert diag_by_id["feature_cone_1"]["status"] == "pass"
+
+
+def test_p0_p1_edge_cases_polarity_unmatched_dist_truncation_and_strategy() -> None:
+    """回归边界用例：内外极性严防反向回退、未匹配孔距排除已消费实测孔、弯头截断降级、新特征坐标修复及字符串0沉孔防误触发。"""
+    from machining_unified.text_to_cad import drawing_vision, standards_kb as skb
+    from machining_unified.text_to_cad.service import _decide_repair_strategy
+
+    # 1. 仅含内孔 Ø20（is_internal=True）绝不能回退通过外轴 pin Ø20 校验
+    metrics_only_hole = {
+        "bbox_mm": {"x": 50.0, "y": 50.0, "z": 20.0},
+        "geometry_audit": {
+            "cylinders_summary": [
+                {"diameter_mm": 20.0, "axis": [0, 0, 1], "center": [0, 0, 10], "span_mm": 20.0, "area_mm2": 1256.6, "is_internal": True}
+            ],
+        },
+    }
+    res_pin = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_only_hole,
+        {"features": [{"feature_type": "pin", "diameter": 20.0, "source": "drawing_annotation"}]},
+    )
+    assert any("圆柱特征直径不符" in x for x in res_pin["issues"]), res_pin
+
+    # 反之仅含外轴 Ø20（is_internal=False）绝不能回退通过 operation=cut 内圆柱校验
+    metrics_only_shaft = {
+        "bbox_mm": {"x": 50.0, "y": 50.0, "z": 20.0},
+        "geometry_audit": {
+            "cylinders_summary": [
+                {"diameter_mm": 20.0, "axis": [0, 0, 1], "center": [0, 0, 10], "span_mm": 20.0, "area_mm2": 1256.6, "is_internal": False}
+            ],
+        },
+    }
+    res_cut = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_only_shaft,
+        {"features": [{"feature_type": "cylinder", "operation": "cut", "diameter": 20.0, "source": "drawing_annotation"}]},
+    )
+    assert any("圆柱特征直径不符" in x for x in res_cut["issues"]), res_cut
+
+    # 2. _match_points_one_to_one 的 unmatched_min_dist_mm 必须针对未消费的实测孔计算，确保收敛追踪真实有效
+    m_a1 = drawing_vision._match_points_one_to_one([(10.0, 0.0), (10.5, 0.0)], [(10.0, 0.0), (50.0, 0.0)], tol=1.2)
+    m_a2 = drawing_vision._match_points_one_to_one([(10.0, 0.0), (10.5, 0.0)], [(10.0, 0.0), (20.0, 0.0)], tol=1.2)
+    assert abs(m_a1["unmatched_min_dist_mm"] - 39.5) < 1e-3, m_a1
+    assert abs(m_a2["unmatched_min_dist_mm"] - 9.5) < 1e-3, m_a2
+
+    # 3. 弯头圆环/水平圆柱截断时应降级为 unverified 而非硬拦截
+    metrics_trunc_bend = {
+        "bbox_mm": {"x": 50.0, "y": 50.0, "z": 50.0},
+        "geometry_audit": {
+            "torus_summary": [{"major_radius_mm": 5.0, "center": [0, 0, 10]}],
+            "cylinders_summary": [{"diameter_mm": 10.0, "axis": [1, 0, 0], "center": [10, 0, 12], "span_mm": 20.0, "area_mm2": 628.0}],
+            "audit_coverage": {"torus_truncated": True, "cylinders_truncated": True},
+        },
+    }
+    res_bend = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_trunc_bend,
+        {"features": [{"feature_type": "bend", "radius": 20.0, "center_z": 30.0, "end_tangent_z": 50.0, "source": "drawing_annotation"}]},
+    )
+    assert res_bend["issues"] == [], res_bend
+    assert len(res_bend["unverified"]) == 2, res_bend
+
+    # 4. 上轮 bbox_main 已解决，本轮转向新故障特征 hole_1_xy（coordinate_error）时应保持局部定向修复
+    sw_coord, note_coord = _decide_repair_strategy(
+        attempt=2,
+        err_cat="coordinate_error",
+        target_feature_id="hole_1_xy",
+        measured_delta=5.0,
+        current_failed_feature_ids=["hole_1_xy"],
+        prev_attempt={"error_category": "dimension_error", "target_feature_id": "bbox_main", "measured_delta": 10.0},
+    )
+    assert sw_coord is False and "已解决特征 bbox_main" in note_coord, (sw_coord, note_coord)
+
+    # 5. counterbore_diameter="0" / "0.0" 不应误触发沉头孔策略
+    _, names_zero_cb = skb.retrieve_modeling_strategies(
+        "简单垫块",
+        extracted_dims={"holes": [{"type": "through", "diameter": 8.0, "counterbore_diameter": "0.0", "count": 1}]},
+    )
+    assert "沉头孔" not in names_zero_cb, names_zero_cb
+
+
+def test_p1_1_repair_loop_end_to_end_convergence_and_switch(monkeypatch) -> None:
+    """端到端集成验证 _run_generate_repair_loop：Attempt 1->2 精准传递 target_feature_id/failed_diagnostics/improvement_note 并按收敛决定策略切换。"""
+    from machining_unified.text_to_cad import service
+    from machining_unified.text_to_cad.sandbox import SandboxResult
+
+    def _fake_run(metrics: dict) -> SandboxResult:
+        return SandboxResult(
+            ok=True,
+            elapsed_ms=10,
+            metrics={"solids": 1, "volume_mm3": 1000.0, "is_valid": True, **metrics},
+            resolved_params={},
+        )
+
+    # Case A: 同特征 bbox_main 显著收敛（10mm -> 2mm -> 0mm），Attempt 2 保持 local_fix
+    runs_a = [
+        _fake_run({"bbox_mm": {"x": 90.0, "y": 50.0, "z": 12.0}}),
+        _fake_run({"bbox_mm": {"x": 82.0, "y": 50.0, "z": 12.0}}),
+        _fake_run({"bbox_mm": {"x": 80.0, "y": 50.0, "z": 12.0}}),
+    ]
+    calls_a: list[dict] = []
+
+    def _mock_exec_a(*args, **kwargs):
+        return runs_a.pop(0)
+
+    def _mock_repair_a(**kwargs):
+        calls_a.append(kwargs)
+        return ("fix", "def build(params): pass")
+
+    monkeypatch.setattr(service, "execute_cad_script", _mock_exec_a)
+    monkeypatch.setattr(service, "repair_cad_code", _mock_repair_a)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _, final_run_a, attempts_a, _, _, defect_a = service._run_generate_repair_loop(
+            session_id="s-a",
+            part_title="t-a",
+            clean_prompt="80x50x12 垫块",
+            used_model_id="deepseek",
+            initial_code="def build(params): pass",
+            sdir=Path(tmp),
+            vlm_enabled=False,
+            vlm_model_name="",
+            assembly_expected=False,
+            notify=lambda *a, **kw: None,
+            extracted_dims={"bounding_box": {"length": 80.0, "width": 50.0, "height": 12.0, "source": "drawing_annotation"}},
+        )
+    assert final_run_a.ok and defect_a is None and attempts_a == 3
+    assert len(calls_a) == 2
+    assert calls_a[0]["repair_mode"] == "local_fix" and calls_a[0]["target_feature_id"] == "bbox_main"
+    assert calls_a[1]["repair_mode"] == "local_fix" and calls_a[1]["target_feature_id"] == "bbox_main"
+    assert "显著改善" in calls_a[1]["improvement_note"]
+    assert calls_a[1]["failed_diagnostics"] and calls_a[1]["failed_diagnostics"][0]["feature_id"] == "bbox_main"
+
+    # Case B: 同特征 feature_bend_1 无改善（delta 10 -> 9.5），Attempt 2 切换 switch_strategy 并定向召回弯杆备用策略
+    runs_b = [
+        _fake_run({"bbox_mm": {"x": 50.0, "y": 50.0, "z": 50.0}, "geometry_audit": {"torus_summary": [{"major_radius_mm": 10.0, "center": [0, 0, 20.0]}]}}),
+        _fake_run({"bbox_mm": {"x": 50.0, "y": 50.0, "z": 50.0}, "geometry_audit": {"torus_summary": [{"major_radius_mm": 10.5, "center": [0, 0, 20.5]}]}}),
+        _fake_run({"bbox_mm": {"x": 50.0, "y": 50.0, "z": 50.0}, "geometry_audit": {"torus_summary": [{"major_radius_mm": 20.0, "center": [0, 0, 30.0]}]}}),
+    ]
+    calls_b: list[dict] = []
+
+    def _mock_exec_b(*args, **kwargs):
+        return runs_b.pop(0)
+
+    def _mock_repair_b(**kwargs):
+        calls_b.append(kwargs)
+        return ("fix", "def build(params): pass")
+
+    monkeypatch.setattr(service, "execute_cad_script", _mock_exec_b)
+    monkeypatch.setattr(service, "repair_cad_code", _mock_repair_b)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _, final_run_b, attempts_b, _, _, defect_b = service._run_generate_repair_loop(
+            session_id="s-b",
+            part_title="t-b",
+            clean_prompt="金属零件",
+            used_model_id="deepseek",
+            initial_code="def build(params): pass",
+            sdir=Path(tmp),
+            vlm_enabled=False,
+            vlm_model_name="",
+            assembly_expected=False,
+            notify=lambda *a, **kw: None,
+            extracted_dims={"features": [{"feature_type": "bend", "radius": 20.0, "center_z": 30.0, "source": "drawing_annotation"}]},
+        )
+    assert final_run_b.ok and defect_b is None and attempts_b == 3
+    assert len(calls_b) == 2
+    assert calls_b[0]["repair_mode"] == "local_fix" and calls_b[0]["target_feature_id"] == "feature_bend_1"
+    assert calls_b[1]["repair_mode"] == "switch_strategy" and calls_b[1]["target_feature_id"] == "feature_bend_1"
+    assert "未能有效改善" in calls_b[1]["improvement_note"]
+    assert "备用建模方法" in calls_b[1]["strategy_context"] and "弯杆" in calls_b[1]["strategy_context"]

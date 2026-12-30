@@ -736,9 +736,9 @@ def _decide_repair_strategy(
             f"上一次局部修复未能有效改善特征 {target_feature_id}{delta_desc}，已切换为备用建模策略。",
         )
 
-    # 2. 上一轮故障特征已被修复且本轮出现新特征非严重错误：保持局部定向修复
+    # 2. 上一轮故障特征已被修复且本轮出现新特征非严重几何错误：保持局部定向修复
     if prev_fid and target_feature_id and target_feature_id != prev_fid:
-        if prev_fid not in current_failed_feature_ids and err_cat not in hard_switch_categories:
+        if prev_fid not in current_failed_feature_ids and err_cat not in severe_geometry_categories:
             return (
                 False,
                 f"上一次修复已解决特征 {prev_fid}，本轮转向新故障特征 {target_feature_id} 进行局部定向修复。",

@@ -880,11 +880,16 @@ def _match_points_one_to_one(
 
     total_dev = sum(d for _, _, d in matched_pairs)
     max_dev = max((d for _, _, d in matched_pairs), default=0.0)
+    matched_measured_indices = {m_idx for _, m_idx, _ in matched_pairs}
+    unmatched_measured_pts = [
+        pt for j, pt in enumerate(measured_pts) if j not in matched_measured_indices
+    ]
+    dist_ref_pts = unmatched_measured_pts if unmatched_measured_pts else measured_pts
     unmatched_dists: list[float] = []
-    if unmatched_targets and measured_pts:
+    if unmatched_targets and dist_ref_pts:
         for ti in unmatched_targets:
             tx, ty = target_pts[ti]
-            unmatched_dists.append(min(math.hypot(mx - tx, my - ty) for mx, my in measured_pts))
+            unmatched_dists.append(min(math.hypot(mx - tx, my - ty) for mx, my in dist_ref_pts))
     unmatched_max = max(unmatched_dists) if unmatched_dists else 0.0
 
     return {
@@ -1822,21 +1827,35 @@ def verify_metrics_against_spec_detailed(
                             f"R={t.get('major_radius_mm')}@Z={t.get('center', [None, None, None])[2]}"
                             for t in torus_summary[:3]
                         ]
-                        msg = (
-                            f"弯头半径或圆心高度不符（特征 #{idx}）：要求 R={t_r}mm、圆心 Z={t_cz}mm，"
-                            f"OCCT 实测圆环面为 {actual_t}，请修正弯头切点与圆心坐标。"
-                        )
-                        issues.append(msg)
-                        _add_diag(
-                            feature_id=ffid,
-                            feature_type="bend",
-                            operation=fop,
-                            status="fail",
-                            target={"radius": t_r, "center_z": t_cz},
-                            measured=actual_t,
-                            delta=best_bend_err if math.isfinite(best_bend_err) else None,
-                            reason=msg,
-                        )
+                        if faces_truncated or torus_truncated:
+                            msg = f"弯头特征 #{idx}（R={t_r}mm, Z={t_cz}mm）未在截断后的圆环面表中命中，降级为待确认（unverified）"
+                            unverified.append(msg)
+                            _add_diag(
+                                feature_id=ffid,
+                                feature_type="bend",
+                                operation=fop,
+                                status="unverified",
+                                target={"radius": t_r, "center_z": t_cz},
+                                measured=actual_t,
+                                delta=best_bend_err if math.isfinite(best_bend_err) else None,
+                                reason=msg,
+                            )
+                        else:
+                            msg = (
+                                f"弯头半径或圆心高度不符（特征 #{idx}）：要求 R={t_r}mm、圆心 Z={t_cz}mm，"
+                                f"OCCT 实测圆环面为 {actual_t}，请修正弯头切点与圆心坐标。"
+                            )
+                            issues.append(msg)
+                            _add_diag(
+                                feature_id=ffid,
+                                feature_type="bend",
+                                operation=fop,
+                                status="fail",
+                                target={"radius": t_r, "center_z": t_cz},
+                                measured=actual_t,
+                                delta=best_bend_err if math.isfinite(best_bend_err) else None,
+                                reason=msg,
+                            )
                     else:
                         msg = f"弯头圆环面（R={t_r}mm, 圆心 Z={t_cz}mm）符合"
                         passed.append(msg)
@@ -1860,28 +1879,21 @@ def verify_metrics_against_spec_detailed(
                         and abs(float(c["axis"][2])) < 0.2
                     ]
                     if not horiz_cyls:
-                        msg = f"弯后水平圆柱段缺失（特征 #{idx}）：要求水平段中心高度 Z={t_end_z:g}mm，但 OCCT 未测得水平圆柱段。"
-                        issues.append(msg)
-                        _add_diag(
-                            feature_id=f"{ffid}_end_z",
-                            feature_type="bend",
-                            operation=fop,
-                            status="fail",
-                            target=t_end_z,
-                            measured=None,
-                            delta=t_end_z,
-                            reason=msg,
-                        )
-                    else:
-                        valid_zs = [float(c["center"][2]) for c in horiz_cyls if len(c.get("center") or []) == 3]
-                        closest_hz = min(valid_zs, key=lambda vz: abs(vz - t_end_z)) if valid_zs else None
-                        hz_delta = abs(closest_hz - t_end_z) if closest_hz is not None else None
-                        if hz_delta is None or hz_delta > 0.8:
-                            got_zs = valid_zs[:3]
-                            msg = (
-                                f"弯后水平杆中心高度不符（特征 #{idx}）：要求水平段中心 Z={t_end_z:g}mm（直段+弯半径），"
-                                f"OCCT 实测水平圆柱中心 Z={got_zs}，请修正弯头连接切点。"
+                        if faces_truncated or cylinders_truncated:
+                            msg = f"弯后水平圆柱段（特征 #{idx}，Z={t_end_z:g}mm）未在截断后的圆柱表中命中，降级为待确认（unverified）"
+                            unverified.append(msg)
+                            _add_diag(
+                                feature_id=f"{ffid}_end_z",
+                                feature_type="bend",
+                                operation=fop,
+                                status="unverified",
+                                target=t_end_z,
+                                measured=None,
+                                delta=None,
+                                reason=msg,
                             )
+                        else:
+                            msg = f"弯后水平圆柱段缺失（特征 #{idx}）：要求水平段中心高度 Z={t_end_z:g}mm，但 OCCT 未测得水平圆柱段。"
                             issues.append(msg)
                             _add_diag(
                                 feature_id=f"{ffid}_end_z",
@@ -1889,10 +1901,45 @@ def verify_metrics_against_spec_detailed(
                                 operation=fop,
                                 status="fail",
                                 target=t_end_z,
-                                measured=closest_hz,
-                                delta=hz_delta,
+                                measured=None,
+                                delta=t_end_z,
                                 reason=msg,
                             )
+                    else:
+                        valid_zs = [float(c["center"][2]) for c in horiz_cyls if len(c.get("center") or []) == 3]
+                        closest_hz = min(valid_zs, key=lambda vz: abs(vz - t_end_z)) if valid_zs else None
+                        hz_delta = abs(closest_hz - t_end_z) if closest_hz is not None else None
+                        if hz_delta is None or hz_delta > 0.8:
+                            if faces_truncated or cylinders_truncated:
+                                msg = f"弯后水平杆中心高度（特征 #{idx}，Z={t_end_z:g}mm）未在截断后的圆柱表中命中，降级为待确认（unverified）"
+                                unverified.append(msg)
+                                _add_diag(
+                                    feature_id=f"{ffid}_end_z",
+                                    feature_type="bend",
+                                    operation=fop,
+                                    status="unverified",
+                                    target=t_end_z,
+                                    measured=closest_hz,
+                                    delta=hz_delta,
+                                    reason=msg,
+                                )
+                            else:
+                                got_zs = valid_zs[:3]
+                                msg = (
+                                    f"弯后水平杆中心高度不符（特征 #{idx}）：要求水平段中心 Z={t_end_z:g}mm（直段+弯半径），"
+                                    f"OCCT 实测水平圆柱中心 Z={got_zs}，请修正弯头连接切点。"
+                                )
+                                issues.append(msg)
+                                _add_diag(
+                                    feature_id=f"{ffid}_end_z",
+                                    feature_type="bend",
+                                    operation=fop,
+                                    status="fail",
+                                    target=t_end_z,
+                                    measured=closest_hz,
+                                    delta=hz_delta,
+                                    reason=msg,
+                                )
                         else:
                             msg = f"弯后水平段中心高度 Z={t_end_z:g}mm 符合"
                             passed.append(msg)
@@ -1910,16 +1957,12 @@ def verify_metrics_against_spec_detailed(
             elif ftype in ("cylinder", "pin", "rod"):
                 t_dia = float(feat["diameter"]) if feat.get("diameter") is not None else None
                 if t_dia is not None and cyls_summary:
-                    # 若为外轴/销杆（pin/rod 或 operation=add），优先匹配非内孔圆柱（兼容旧数据 is_internal=None）
+                    # 严格按内外极性过滤（保留 legacy is_internal=None 兼容），绝不回退到相反极性避免内孔冒充外轴/外轴冒充内孔
                     candidates = cyls_summary
                     if ftype in ("pin", "rod") or feat.get("operation") == "add":
-                        ext_cands = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not True]
-                        if ext_cands:
-                            candidates = ext_cands
+                        candidates = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not True]
                     elif feat.get("operation") == "cut":
-                        int_cands = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not False]
-                        if int_cands:
-                            candidates = int_cands
+                        candidates = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not False]
                     dias = [float(c.get("diameter_mm") or 0.0) for c in candidates if isinstance(c, dict)]
                     closest_d = min(dias, key=lambda d: abs(d - t_dia)) if dias else None
                     d_delta = abs(closest_d - t_dia) if closest_d is not None else None

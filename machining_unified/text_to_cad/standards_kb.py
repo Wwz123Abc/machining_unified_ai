@@ -724,7 +724,13 @@ def retrieve_modeling_strategies(
                     cnt = int(h.get("count") or (len(pos) if isinstance(pos, list) else 0) or 1)
                 except (TypeError, ValueError):
                     cnt = 1
-                if htype == "counterbore" or (cb_dia is not None and cb_dia not in (0, 0.0, "")):
+                has_cb_dia = False
+                if cb_dia is not None and cb_dia not in (0, 0.0, "", False):
+                    try:
+                        has_cb_dia = float(cb_dia) > 0.0
+                    except (TypeError, ValueError):
+                        has_cb_dia = False
+                if htype == "counterbore" or has_cb_dia:
                     extra_tokens.append("沉头孔")
                     if side in ("bottom", "back", "反面", "底面"):
                         extra_tokens.append("反面")
