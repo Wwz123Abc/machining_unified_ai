@@ -2243,3 +2243,40 @@ def test_stadium_slot_exempt_from_partial_broken_holes():
         slots2 = audit2.get("slot_summary") or []
         assert len(slots2) == 1, slots2
         assert abs(slots2[0]["width_mm"] - 10.0) <= 0.2 and abs(slots2[0]["length_mm"] - 24.0) <= 0.2, slots2
+
+
+def test_expanded_dual_knowledge_base_retrieval():
+    """验证扩充后的双知识库（24 张国标/工艺卡 + 22 项建模策略）ID 唯一且高精准召回。"""
+    from machining_unified.text_to_cad import standards_kb as skb
+
+    assert len(skb._SNIPPETS) == 24
+    assert len({s.id for s in skb._SNIPPETS}) == 24
+    assert len(skb._MODELING_STRATEGIES) == 22
+    assert len({s.id for s in skb._MODELING_STRATEGIES}) == 22
+
+    # 国标/工艺卡精准召回
+    cases_kb = [
+        ("HGR20直线导轨安装底板带定位台肩", "直线导轨与滑块安装规范（MGN/HGR）"),
+        ("SMC手指气缸MHF2安装块带G1/8气口", "气缸与气口接口规范（SMC/亚德客）"),
+        ("SFU1605丝杆螺母座配BK12支撑座", "滚珠丝杠与支撑座规范（SFU/BK/BF）"),
+        ("DN50平焊管法兰盘", "管法兰与圆盘法兰规范（GB/T 9119）"),
+        ("铝板开4个M6平头螺丝90度沉孔", "GB/T 70.3 90° 沉头（平头）螺钉锥孔"),
+        ("GT2同步轮带D型轴和M4顶丝", "同步带轮（GT2/HTD）与联轴器锁紧规范"),
+        ("FDM 3D打印卡扣外壳", "3D 打印（FDM/SLA）间隙与自支撑规范"),
+    ]
+    for q, expected_tag in cases_kb:
+        ctx, tags = skb.retrieve_engineering_context(q)
+        assert expected_tag in tags, f"query={q!r} got tags={tags}"
+        assert ctx
+
+    # 建模策略精准召回（含优先与切换备用模式）
+    s_txt, s_names = skb.retrieve_modeling_strategies("做一个6205立式轴承座，左右开12x22腰形槽，顶部注油孔")
+    assert "立式轴承座 / 水平轴承孔座体" in s_names, s_names
+    assert "腰形槽 / 调节长圆孔" in s_names, s_names
+    assert "严禁用底座 Y 宽 W 替代" in s_txt
+
+    fb_txt, fb_names = skb.retrieve_modeling_strategies(
+        "多台阶异形安装板，背面减重槽，最后统一倒角", prefer_fallback=True
+    )
+    assert "多台阶 / 正反面异形安装板" in fb_names, fb_names
+    assert "备用建模方法" in fb_txt

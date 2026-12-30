@@ -259,6 +259,121 @@ _SNIPPETS: list[KnowledgeSnippet] = [
             "  * 务必按对应轴径/孔径查国标槽径 d2 与槽宽 m，槽口处去毛刺并避免尖锐应力集中。"
         ),
     ),
+    KnowledgeSnippet(
+        id="gb_linear_guide",
+        tag="直线导轨与滑块安装规范（MGN/HGR）",
+        keywords=("直线导轨", "导轨", "滑轨", "滑块", "上银", "hiwin", "mgn", "hgr", "hgw", "linear guide"),
+        regex=r"(?<![A-Za-z0-9])(MGN|MGW|HGR|HGW|EGR|EGW)\s*(9|12|15|20|25|30)(?![0-9])",
+        content=(
+            "【常用直线导轨安装基准参考（HIWIN MGN/HGR 系列，单位 mm）】\n"
+            "- MGN12: 轨宽 12, 安装孔 M3 节距 25; MGN15: 轨宽 15, 安装孔 M3 节距 40\n"
+            "- HGR15: 轨宽 15, 安装孔 M4 节距 60, 基准台肩高 3.0, 根部避让倒角 <= R0.5\n"
+            "- HGR20: 轨宽 20, 安装孔 M5 节距 60, 基准台肩高 3.5, 根部避让倒角 <= R0.6\n"
+            "- HGR25: 轨宽 25, 安装孔 M6 节距 60, 基准台肩高 4.5, 根部避让倒角 <= R1.0\n"
+            "提示：导轨安装面建议一侧留精确靠山台肩定位，台肩根部切 0.5~1.0mm 清根避让槽防干涉。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_pneumatic_cylinder",
+        tag="气缸与气口接口规范（SMC/亚德客）",
+        keywords=("气缸", "手指气缸", "滑台气缸", "气爪", "气口", "气管", "smc", "hlq", "mhf", "sda", "mal", "pneumatic", "cylinder"),
+        regex=r"(?<![A-Za-z0-9])(HLQ|MHF2?|SDA|MAL|MGPM|MXS|CXSM)\s*\d+(?![A-Za-z0-9])|(?<![A-Za-z0-9])G1/(8|4|2)(?![0-9])",
+        content=(
+            "【气动元件安装与气口螺纹参考（单位 mm）】\n"
+            "- 常用气口攻丝底孔：M5×0.8 → Ø4.2 | G1/8(RC1/8) → Ø8.6 | G1/4(RC1/4) → Ø11.5 | G3/8 → Ø15.0\n"
+            "- 气缸安装孔通常配 2× Ø3/Ø4 H7 定位销孔 + 4× M4/M5 沉头或螺纹孔，进排气口在侧面沿水平轴贯穿至主缸孔。\n"
+            "提示：多向通孔（水平气口 + 竖直安装孔）务必校核空间错位间距 >= 2.0mm，防止气路串通。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_ball_screw_support",
+        tag="滚珠丝杠与支撑座规范（SFU/BK/BF）",
+        keywords=("滚珠丝杠", "丝杠", "丝杆", "螺母座", "支撑座", "sfu", "bk10", "bk12", "bk15", "bf12", "ball screw"),
+        regex=r"(?<![A-Za-z0-9])(SFU\d{4}|BK1[025]|BF1[025]|FK1[025]|FF1[025])(?![0-9])",
+        content=(
+            "【滚珠丝杠螺母与支撑座安装参考（单位 mm）】\n"
+            "- SFU1605 螺母: 外径 Ø28, 法兰 Ø48 (双边切平宽 40), 分布圆 PCD Ø38, 6×Ø5.5\n"
+            "- SFU2005 螺母: 外径 Ø36, 法兰 Ø58 (双边切平宽 44), 分布圆 PCD Ø47, 6×Ø6.6\n"
+            "- BK12/BF12 支撑座: 中心高 25, 底宽 60, 孔距 46, 安装孔 M6\n"
+            "- BK15/BF15 支撑座: 中心高 28, 底宽 70, 孔距 54, 安装孔 M6\n"
+            "提示：螺母座中心高必须与 BK/BF 支撑座及导轨滑块高度严格对齐。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_pipe_flange",
+        tag="管法兰与圆盘法兰规范（GB/T 9119）",
+        keywords=("管法兰", "法兰", "法兰盘", "分布圆", "pcd", "dn15", "dn20", "dn25", "dn50", "flange"),
+        regex=r"(?<![A-Za-z0-9])DN(15|20|25|32|40|50|65|80|100)(?![0-9])",
+        content=(
+            "【常用平焊管法兰参考（PN16，单位 mm；压力容器请按 GB/T 9119 复核）】\n"
+            "- DN15: 外径 Ø95, PCD Ø65, 4×Ø14, 厚 14 | DN25: 外径 Ø115, PCD Ø85, 4×Ø14, 厚 16\n"
+            "- DN40: 外径 Ø150, PCD Ø110, 4×Ø18, 厚 18 | DN50: 外径 Ø165, PCD Ø125, 4×Ø18, 厚 18\n"
+            "- DN80: 外径 Ø200, PCD Ø160, 8×Ø18, 厚 20 | DN100: 外径 Ø220, PCD Ø180, 8×Ø18, 厚 20\n"
+            "提示：常规圆盘法兰优先调用 `machining_cad.flange_plate(...)`，螺栓孔用 `PolarLocations(pcd/2, n)` 均布。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_countersink_screw",
+        tag="GB/T 70.3 90° 沉头（平头）螺钉锥孔",
+        keywords=("平头螺钉", "平头螺丝", "锥形沉孔", "90度沉孔", "埋头螺钉", "countersink", "flat head"),
+        regex=r"(?:平头|埋头|锥形沉孔|90°沉孔).*(?:M[3-9]|M1[02])|(?:M[3-9]|M1[02]).*(?:平头|埋头|锥形沉孔)",
+        content=(
+            "【国标 90° 沉头（平头）螺钉锥形沉孔尺寸（GB/T 70.3 / ISO 10642，单位 mm）】\n"
+            "- M3: 过孔 Ø3.4, 90°锥口外径 Ø6.5 | M4: 过孔 Ø4.5, 锥口外径 Ø8.6\n"
+            "- M5: 过孔 Ø5.5, 锥口外径 Ø10.6 | M6: 过孔 Ø6.6, 锥口外径 Ø12.6\n"
+            "- M8: 过孔 Ø9.0, 锥口外径 Ø16.8 | M10: 过孔 Ø11.0, 锥口外径 Ø20.8\n"
+            "提示：板厚应 >= 锥深 + 1.5mm（锥深 = (锥口径 - 过孔径) / 2），避免孔口变薄刃。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_cnc_machining_design",
+        tag="CNC 机加工可制造性（DFM）规范",
+        keywords=("cnc", "机加工", "铣削", "加工中心", "清根", "避空槽", "减重槽", "薄壁", "可制造性"),
+        regex=None,
+        content=(
+            "【CNC 三轴铣削核心可制造性规范（单位 mm）】\n"
+            "- 内腔竖直转角必须留立铣刀圆角：建议 R >= 槽深 / 6（常用 R2 / R3 / R5），避免 R=0 内直角；\n"
+            "- 最小安全壁厚：铝合金 >= 1.5mm（推荐 >= 2.0mm），碳钢/不锈钢 >= 1.0~1.5mm；\n"
+            "- 孔边到外缘/槽壁安全距离 >= 1.5~2.0mm，盲孔深径比 <= 5；\n"
+            "- 装配靠山直角根部宜切 0.5~1.0mm 清根越程槽，保证配合件贴合不顶角。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_bearing_shoulder",
+        tag="轴承轴肩、退刀槽与端盖定位规范",
+        keywords=("轴肩", "退刀槽", "越程槽", "轴承端盖", "压盖", "定位台肩", "shoulder", "undercut"),
+        regex=None,
+        content=(
+            "【轴承定位轴肩与磨削退刀槽规范（单位 mm）】\n"
+            "- 轴肩高度 h：一般取轴承内圈厚度的 2/3~3/4（常用 2.5~5.0mm），既保证可靠轴向定位又不高于内圈外缘；\n"
+            "- 轴肩根部过渡圆角 R 必须小于轴承内圈倒角 r（通常 R <= 0.5~0.8mm），或切宽 2~3mm × 深 0.5~1.0mm 的退刀槽；\n"
+            "- 轴承端盖止口与座孔采用间隙配合（止口外径 = 轴承孔径 D - 0.05mm），压紧面伸入轴承室 2~4mm。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_pulley_coupling",
+        tag="同步带轮（GT2/HTD）与联轴器锁紧规范",
+        keywords=("同步带轮", "同步轮", "皮带轮", "带轮", "联轴器", "顶丝", "d型轴", "gt2", "htd", "pulley", "coupling"),
+        regex=r"(?<![A-Za-z0-9])(GT2|HTD\s*[358]M|T5|AT5|XL)(?![A-Za-z0-9])",
+        content=(
+            "【同步带轮与联轴器常用结构参考（单位 mm）】\n"
+            "- 常见齿距：GT2 = 2.0mm | HTD 3M = 3.0mm | HTD 5M = 5.0mm；带轮两端挡边厚 1.5~2.0mm，外径比齿顶大 4~6mm；\n"
+            "- 轮毂径向顶丝孔：轴径 <= 8mm 配 M3(底孔 Ø2.5)，轴径 8~14mm 配 M4(Ø3.3)，轴径 14~22mm 配 M5(Ø4.2)；\n"
+            "- D 型扁轴切边深度一般为 0.15~0.25 × 轴半径（如 Ø8 轴切深 0.8~1.0mm），顶丝正对扁平面锁紧。"
+        ),
+    ),
+    KnowledgeSnippet(
+        id="gb_3d_printing_clearance",
+        tag="3D 打印（FDM/SLA）间隙与自支撑规范",
+        keywords=("3d打印", "fdm", "sla", "光固化", "打印件", "卡扣", "悬垂", "3d print"),
+        regex=None,
+        content=(
+            "【3D 打印零件装配间隙与结构设计参考（单位 mm）】\n"
+            "- 装配间隙：紧配/插接留单边 0.10~0.15mm，滑配/转动留单边 0.25~0.40mm；\n"
+            "- 最小壁厚：FDM >= 1.6mm（4 圈 0.4mm 喷嘴），SLA >= 1.2mm；\n"
+            "- 悬垂角度尽量 <= 45°，底面外缘宜倒 C0.5~C1.0 倒角防象脚效应，小孔建议实测偏大 +0.2mm 补偿收缩。"
+        ),
+    ),
 ]
 
 
@@ -267,13 +382,21 @@ _SYNONYM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("攻牙", "攻丝"),
     ("跑道孔", "腰型孔"),
     ("长圆槽", "腰型孔"),
+    ("腰形槽", "腰型孔"),
+    ("腰形孔", "腰型孔"),
     ("椭圆孔", "腰型孔"),
     ("沉孔", "沉头孔"),
+    ("平头螺丝", "平头螺钉 锥形沉孔"),
     ("42电机", "42步进 nema17"),
     ("57电机", "57步进 nema23"),
     ("86电机", "86步进 nema34"),
     ("卡环", "卡簧"),
     ("欧标型材", "铝型材"),
+    ("滑轨", "直线导轨"),
+    ("丝杆", "滚珠丝杠"),
+    ("同步轮", "同步带轮"),
+    ("越程槽", "退刀槽"),
+    ("气爪", "手指气缸 气缸"),
 )
 
 
@@ -465,6 +588,100 @@ _MODELING_STRATEGIES: list[ModelingStrategy] = [
         primary_method="先整块拉伸外包矩形主体，再布尔切出中间 U 型开口槽与凹腔（天然保证单一实体 solids=1）",
         fallback_method="分别构造左右翼臂与后横梁并确保相互重叠 >= 1.0mm 后布尔合并，再切除凹腔",
         constraints=("严禁翼臂与横梁仅切线接触导致 3 个分离实体", "先做主体与大槽布尔，最后统一小圆角"),
+    ),
+    ModelingStrategy(
+        id="pillow_block_housing",
+        feature_name="立式轴承座 / 水平轴承孔座体",
+        keywords=("轴承座", "立式轴承座", "轴承孔", "注油孔", "pillow block", "bearing housing"),
+        primary_method="优先调用 machining_cad.pillow_block_housing，或底座 + 立墙（立墙 X 宽必须 >= 轴承外径 D + 2×wall，严禁用底座 Y 宽 W 替代！）融合后，沿 Y 贯穿轴承孔并从顶部打竖直注油孔至孔内壁",
+        fallback_method="在 Plane.XZ 绘制底座以上半圆拱顶立墙轮廓沿 Y 双向拉伸与底座重叠 0.5mm 融合，再切轴承孔与腰形安装槽",
+        constraints=(
+            "立墙横向宽度必须严格大于轴承外径 D + 2×wall（否则轴承孔会把立墙切穿劈成 2 个悬空实体）",
+            "轴承中心高 H 需满足 H - D/2 >= base_thickness + 2mm",
+            "顶部注油孔贯通至轴承孔内壁（Z 从顶面到 H + D/2 - 2mm），不可只打盲孔未连通",
+        ),
+    ),
+    ModelingStrategy(
+        id="stadium_slot",
+        feature_name="腰形槽 / 调节长圆孔",
+        keywords=("腰形槽", "腰型槽", "腰型孔", "腰形孔", "长圆孔", "调节槽", "slot", "obround"),
+        primary_method="在 Plane.XY.offset(-1.0) 草图中使用 SlotOverall(width=slot_len, height=slot_w) 沿 Z 贯穿切除 extrude(amount=T+2.0, mode=Mode.SUBTRACT)",
+        fallback_method="在同草图中用中心 Rectangle(slot_len - slot_w, slot_w) 并集两端 Circle(slot_w/2) 后一次贯穿切除",
+        constraints=(
+            "腰形槽总长 slot_len 必须严格大于槽宽 slot_w",
+            "槽外端距零件边缘及相邻立墙至少保留 >= 2.0mm 安全壁厚",
+        ),
+    ),
+    ModelingStrategy(
+        id="countersink_hole",
+        feature_name="90° 锥形沉头孔（平头螺钉）",
+        keywords=("平头螺钉", "平头螺丝", "锥形沉孔", "埋头", "countersink"),
+        primary_method="正面顶面使用 CounterSinkHole(radius=r_through, counter_sink_radius=r_head, counter_sink_angle=90)；或通孔 Cylinder + 倒置 Cone 组合 Mode.SUBTRACT",
+        fallback_method="反面（底面 Z=0 向上）严禁直接用 CounterSinkHole（会朝 -Z 钻空），必须用通孔 Cylinder + Z=0 处底大顶小的 Cone(..., mode=Mode.SUBTRACT)",
+        constraints=(
+            "锥形沉孔深度 (d_head - d_through)/2 必须小于板厚 - 1.5mm，防孔口切穿成薄刃",
+            "过孔与锥口严格同轴",
+        ),
+    ),
+    ModelingStrategy(
+        id="flange_with_boss",
+        feature_name="带凸台/止口圆盘法兰",
+        keywords=("法兰", "法兰盘", "圆盘", "端盖", "压盖", "止口", "flange", "cap"),
+        primary_method="优先调用 machining_cad.flange_plate，或同轴分段 Cylinder 重叠 0.2mm 融合主体与止口凸台，再以 PolarLocations(pcd/2, n) 统一切除螺栓孔阵",
+        fallback_method="在 Plane.XZ 绘制带止口台阶的回转半截面执行 revolve()，再打中心孔与均布螺栓孔",
+        constraints=(
+            "外圆、止口凸台、中心孔与螺栓分布圆必须严格同轴",
+            "螺栓孔分布圆 PCD 满足 中心孔径 + 2×孔径 + 4mm <= PCD <= 法兰外径 - 2×孔径 - 4mm",
+        ),
+    ),
+    ModelingStrategy(
+        id="hollow_enclosure_pocket",
+        feature_name="多腔体 / 减重槽盒体",
+        keywords=("壳体", "外壳", "盒体", "腔体", "减重槽", "格栅", "enclosure", "pocket", "cavity"),
+        primary_method="先整块拉伸外轮廓（RectangleRounded），再从顶面或指定面以内部减法腔（RectangleRounded / Box Mode.SUBTRACT）挖出主腔与分格减重槽",
+        fallback_method="将底板与四周封闭围墙重叠 0.5mm 融合构造腔体，严禁在复杂多特征上盲目使用易报错的 offset 抽壳",
+        constraints=(
+            "底厚与侧壁厚均 >= 1.5mm，内腔圆角 radius = max(1.0, outer_r - wall)",
+            "若要求背面减重槽，务必从底面 Z=-1 向上切除至指定槽深，不可挖到正面",
+        ),
+    ),
+    ModelingStrategy(
+        id="dovetail_t_slot",
+        feature_name="T 型槽 / 燕尾槽",
+        keywords=("t型槽", "t槽", "燕尾槽", "导槽", "t-slot", "dovetail"),
+        primary_method="优先调用 machining_cad.t_slot_profile，或在端面（Plane.YZ / Plane.XZ）绘制完整 T 型或燕尾封闭截面后沿通长方向一次 extrude(mode=Mode.SUBTRACT)",
+        fallback_method="先切上口窄颈矩形槽，再切底部宽腔矩形/梯形槽，两槽高度重叠 >= 0.5mm 保证贯通",
+        constraints=("槽顶颈深与总深之和必须小于板厚 - 4mm，保证槽底承载强度",),
+    ),
+    ModelingStrategy(
+        id="d_shaft_and_setscrew",
+        feature_name="D 型扁轴与径向顶丝孔",
+        keywords=("d型轴", "扁轴", "切边轴", "顶丝", "止付螺钉", "同步带轮", "联轴器", "d-shaft", "setscrew"),
+        primary_method="D 型轴先生成整圆轴，再用单侧切边 Box(mode=Mode.SUBTRACT) 切平扁面；轮毂径向顶丝孔用旋转 90° 的 Cylinder 从外圆贯通至内孔壁",
+        fallback_method="在 Plane.XY 绘制圆与弦截交的 D 形草图直接拉伸",
+        constraints=("径向顶丝孔中心轴线必须垂直穿过主轴轴线并贯通至内孔，且避开键槽空腔",),
+    ),
+    ModelingStrategy(
+        id="chamfer_fillet_order",
+        feature_name="倒角与圆角防爆顺序",
+        keywords=("倒角", "圆角", "清角", "去毛刺", "chamfer", "fillet"),
+        primary_method="所有主体融合、孔、槽布尔切除完成后，在最后阶段按明确几何条件筛选边再执行 fillet / chamfer",
+        fallback_method="若批量倒角/圆角导致 OCCT 拓扑失败，缩小半径至壁厚 30% 以内，或拆分为外轮廓竖直边与顶面边分批包裹 try/except 执行",
+        constraints=(
+            "倒角/圆角尺寸严禁大于相邻最小台阶宽或壁厚的 40%",
+            "禁止在布尔合并前对接触边提前倒圆角，避免产生缝隙或分离实体",
+        ),
+    ),
+    ModelingStrategy(
+        id="multi_step_datum_plate",
+        feature_name="多台阶 / 正反面异形安装板",
+        keywords=("台阶", "多台阶", "平台", "沉台", "凹台", "异形板", "安装块", "stepped", "datum"),
+        primary_method="统一以底面 Z=0 为全局绝对基准，先按总长×总宽×总高拉伸整块毛坯，再按每级平台目标 Z 高度自顶向下逐层布尔切除（切至准确 Z 平面）",
+        fallback_method="在底板基准上按绝对 Z 坐标分段叠加凸台（向下重叠 0.5mm 防悬空），最后统一开正反面孔系",
+        constraints=(
+            "所有平台高度必须直接引用绝对 Z 坐标（以底面 Z=0 计），避免层层累加产生累积误差",
+            "各台阶高度差与图纸标注严格一致",
+        ),
     ),
 ]
 
