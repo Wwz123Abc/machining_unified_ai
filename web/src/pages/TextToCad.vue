@@ -1607,8 +1607,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="export-strip">
-          <div class="export-buttons">
-            <span class="export-group-label">导出文档</span>
+          <div class="export-buttons export-buttons--files">
+            <span class="export-group-label">导出</span>
             <el-button size="small" :disabled="!session?.exports?.step || isBusy" @click="onDownload('step')">
               STEP
             </el-button>
@@ -1618,16 +1618,15 @@ onBeforeUnmount(() => {
             <el-button size="small" :disabled="!session?.exports?.step || isBusy" @click="onDownload('dxf')">
               DXF
             </el-button>
-            <el-button size="small" :disabled="!session?.exports?.step || isBusy" @click="onOpenDrawing">
-              四视图工程图
+            <el-button size="small" :disabled="!session?.exports?.step || isBusy" title="预览与下载 GB/T A3 四视图工程详图" @click="onOpenDrawing">
+              四视图
             </el-button>
             <el-button size="small" :disabled="!session?.exports?.py || isBusy" @click="onDownload('py')">
               .py
             </el-button>
             <el-button
               size="small"
-              type="success"
-              plain
+              class="export-zip-btn"
               :disabled="!session?.exports?.step || isBusy"
               title="一键打包 STEP + STL + DXF + 四视图工程图 + .py + 工程规格与 DFM 报告"
               @click="onDownloadPackage"
@@ -1635,7 +1634,7 @@ onBeforeUnmount(() => {
               交付包 ZIP
             </el-button>
           </div>
-          <div class="export-buttons">
+          <div class="export-buttons export-buttons--actions">
             <el-button
               size="small"
               plain
@@ -2036,14 +2035,15 @@ onBeforeUnmount(() => {
   --t2c-text-muted: #8b95a5;
 
   display: grid;
-  grid-template-columns: minmax(320px, 360px) minmax(440px, 1fr) minmax(320px, 355px);
+  grid-template-columns: minmax(310px, 355px) minmax(440px, 1fr) minmax(310px, 345px);
   gap: 10px;
-  height: calc(100vh - 88px);
-  min-height: 560px;
+  height: 100%;
+  min-height: 0;
   background: var(--t2c-bg);
   padding: 6px;
   border-radius: 12px;
   box-sizing: border-box;
+  overflow: hidden;
 }
 
 .t2c-studio--fullscreen {
@@ -2063,19 +2063,29 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 8px;
+  flex-wrap: nowrap;
+  gap: 8px;
   padding: 2px 2px 7px;
   border-bottom: 1px solid var(--t2c-border);
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .workspace-bar__group {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
   min-width: 0;
+}
+
+.workspace-bar__group:first-child {
+  flex: 1 1 0;
+  overflow: hidden;
+}
+
+.workspace-bar__group:last-child {
+  flex-shrink: 0;
 }
 
 .workspace-bar__title {
@@ -2085,7 +2095,8 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .ws-btn {
@@ -2715,8 +2726,9 @@ onBeforeUnmount(() => {
 }
 
 .chat-bubble--user {
-  background: rgba(56, 189, 248, 0.13);
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-left: 3px solid #38bdf8;
 }
 
 .chat-bubble--assistant {
@@ -3000,8 +3012,16 @@ onBeforeUnmount(() => {
 }
 
 .composer-btn-group :deep(.el-button.is-disabled) {
-  opacity: 0.42 !important;
+  opacity: 0.45 !important;
   filter: grayscale(0.25);
+}
+
+.composer-btn-group :deep(.el-button--primary.is-disabled) {
+  background: rgba(56, 189, 248, 0.14) !important;
+  border-color: rgba(56, 189, 248, 0.24) !important;
+  color: rgba(226, 232, 240, 0.5) !important;
+  opacity: 1 !important;
+  filter: none;
 }
 
 .composer-attach-btn {
@@ -3009,8 +3029,8 @@ onBeforeUnmount(() => {
 }
 
 .composer-hint {
-  font-size: 10.5px;
-  color: var(--ind-text-placeholder);
+  font-size: 11px;
+  color: #8b9bb0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3132,7 +3152,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 10px;
   padding-top: 8px;
   border-top: 1px solid var(--t2c-border);
 }
@@ -3141,18 +3161,46 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+}
+
+.export-buttons :deep(.el-button + .el-button) {
+  margin-left: 0 !important;
+}
+
+.export-buttons :deep(.el-button--small) {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.export-buttons--actions {
+  margin-left: auto;
 }
 
 .export-group-label {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  color: #4ade80;
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.3);
-  padding: 3px 8px;
-  border-radius: 5px;
+  color: var(--t2c-text-muted);
+  letter-spacing: 0.04em;
+  padding-right: 2px;
   white-space: nowrap;
+}
+
+.export-zip-btn {
+  background: rgba(16, 185, 129, 0.14) !important;
+  border-color: rgba(16, 185, 129, 0.42) !important;
+  color: #6ee7b7 !important;
+}
+
+.export-zip-btn:hover:not(.is-disabled) {
+  background: rgba(16, 185, 129, 0.24) !important;
+  border-color: rgba(16, 185, 129, 0.65) !important;
+  color: #a7f3d0 !important;
+}
+
+.export-zip-btn.is-disabled {
+  opacity: 0.4 !important;
 }
 
 .right-tabs {
@@ -3417,11 +3465,18 @@ onBeforeUnmount(() => {
   color: var(--t2c-text-muted);
 }
 
+.vlm-card :deep(.el-button.is-disabled) {
+  background: rgba(255, 255, 255, 0.03) !important;
+  border-color: rgba(148, 163, 184, 0.2) !important;
+  color: rgba(148, 163, 184, 0.45) !important;
+}
+
 .code-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
   gap: 8px;
+  min-width: 0;
 }
 
 .code-toolbar {
@@ -3434,6 +3489,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 360px;
   width: 100%;
+  box-sizing: border-box;
   background: #0d1015;
   color: #dce6f2;
   border: 1px solid var(--t2c-border);
@@ -3491,6 +3547,9 @@ onBeforeUnmount(() => {
 .version-card__note {
   font-size: 12.5px;
   color: var(--ind-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .version-card__meta {

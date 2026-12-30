@@ -22,7 +22,7 @@ function onSelect(index: string) {
         <el-menu-item index="/text-to-cad">文本建模</el-menu-item>
       </el-menu>
     </el-header>
-    <el-main>
+    <el-main class="app-main" :class="{ 'app-main--studio': route.path === '/text-to-cad' }">
       <router-view />
     </el-main>
   </el-container>
@@ -57,6 +57,12 @@ function onSelect(index: string) {
 .el-menu--horizontal {
   border-bottom: none !important;
   flex: 1;
+}
+.app-main--studio {
+  padding: 8px 10px !important;
+  overflow: hidden !important;
+  height: calc(100vh - 56px);
+  box-sizing: border-box;
 }
 </style>
 
