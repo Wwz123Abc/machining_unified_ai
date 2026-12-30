@@ -1,8 +1,8 @@
-# 机械智能制造统一工作台
+# 工艺智核 · 机械智能制造统一工作台（`machining_unified_ai`）
 
-这是从 `machining_process_rag1` 和 `step_model_retrieval` 派生出的独立融合项目。两个源项目保持原状；本项目采用 `step_model_retrieval` 中更完善的 CAD、混合检索与多模态实现。
+本项目是集 **「3,091 历史 CAD 零件多模态智能检索」** 与 **「Text-to-CAD 参数化三维建模（文字 / 2D 工程图 / PDF → OpenCASCADE B-Rep 实体）」** 于一体的工业级 AI 辅助机械设计平台。
 
-当前定位是**纯 CAD 模型检索系统**（企业资料问答工作区已于 2026-08-17 移除，不生成加工工艺方案）。表现层已于 2026-08-23 切换为 **Vue 3 + Element Plus**（`web/`），由 **FastAPI**（`machining_unified/api/service.py`）单端口（`8010`）统一承载前端页面与 API。
+表现层采用 **Vue 3 + Element Plus + Three.js**（`web/`），由 **FastAPI**（`machining_unified/api/service.py`）单端口（本地 `8010` / 线上 `8020` + Nginx 反代）统一承载前端页面与 API。
 
 ## 快速启动（推荐）
 
@@ -13,13 +13,25 @@ cd C:\Users\w\Desktop\freecad\machining_unified_ai
 .\start.ps1
 ```
 
-访问 `http://127.0.0.1:8010`。
+访问：
+- 零件多模态检索工作台：`http://127.0.0.1:8010`
+- Text-to-CAD 参数化建模工作台：`http://127.0.0.1:8010/text-to-cad`
 
-## 功能区
+## 核心功能区
 
-### 模型检索
+### 1. Text-to-CAD 参数化三维建模（`/text-to-cad`）
 
-- STEP → OCP/XCAF 几何事实 → 可解释加权相似检索；
+- **文字 + 多模态 2D 工程图/PDF 混合输入**：支持纯文字描述、一键「AI 润色提示词」，也支持拖拽/粘贴/上传最多 4 张工程图（PNG/JPG/WebP/矢量与扫描 PDF），自动识图融合生成结构化几何规格；
+- **国标知识 + 建模策略双注入**：内置 15 张国标/工艺卡片（`GB/T 5277/196/1095/119/3452`、轴承、型材、电机法兰等）与 13 项几何建模策略知识库，搭配 `machining_cad` 10 大参数化机械原语；
+- **常驻热核 OpenCASCADE 沙箱**：AST 白名单安检 + `build123d 0.15` / `nanocct` 双精度 B-Rep 内核 + SHA-256 `.brep` 指纹缓存，滑块调参 `~0.3s` 实时刷新；
+- **OCCT 确定性几何验收 + 两阶段自愈**：自动核验单实体/水密性、外包尺寸、竖直/水平轴孔数、盲孔深、显式孔位 XY 坐标、正反面沉孔方向、Z 平台分层、L 弯杆圆环关系、装配体实体干涉与腰形槽配对豁免；失败时自动分类并执行 `局部修复 → 切换备用建模策略`；
+- **DFM 体检与全格式工业交付**：实时 DFM 工艺评分、Three.js 高精度 3D 视口（剖切 / 爆炸视图 / 点选表面坐标回填）、一键导出 `STEP (Unit.MM)` / `STL` / `DXF` / `GB/T A3 四视图 SVG` / `.py` / 完整交付包 ZIP，并支持一键在 3,091 零件库中查重与归档入库；
+- **外观概念 3D 辅引擎**：内置 Tripo3D 自由曲面生成，支持 PBR `.glb` 预览。
+- 详细架构与技术流程见 [docs/TEXT_TO_CAD_ARCHITECTURE_FLOW.md](docs/TEXT_TO_CAD_ARCHITECTURE_FLOW.md) 与 [docs/PROJECT_FLOW_AND_INTERNALS.md](docs/PROJECT_FLOW_AND_INTERNALS.md)。
+
+### 2. 历史 CAD 零件多模态检索（`/`）
+
+- STEP → OCP/XCAF 几何事实 → 身份精确命中 + 可解释加权相似检索；
 - STEP 或中文描述 → BGE + Chroma 语义召回；
 - 中文描述 → BGE、BM25 与工程类别知识融合排序；
 - 图片 → CLIP 或离线轮廓指纹检索；
@@ -38,31 +50,40 @@ cd C:\Users\w\Desktop\freecad\machining_unified_ai
 
 ## 代码与数据结构
 
-业务代码集中在 `machining_unified/` 包中：`api/` 提供 FastAPI 服务壳，`cad/` 处理 STEP 几何，`retrieval/` 处理 RAG 与多模态召回，`knowledge/` 处理知识和证据，`services/` 负责页面用例，`storage/` 管理本地状态，`observability/` 负责健康检查/指标/告警。旧 Streamlit 入口（`app.py` / `app_pages/` / `machining_unified/ui/`）保留作历史参考。
+业务代码集中在 `machining_unified/` 包中：`api/` 提供 FastAPI 服务壳，`text_to_cad/` 负责参数化建模、工程图识图、沙箱编译、OCCT 验收与 DFM，`cad/` 处理 STEP 几何，`retrieval/` 处理 RAG 与多模态召回，`knowledge/` 处理知识和证据，`services/` 负责页面用例，`storage/` 管理本地状态，`observability/` 负责健康检查/指标/告警。旧 Streamlit 入口（`app.py` / `app_pages/` / `machining_unified/ui/`）保留作历史参考。
 
 数据按职责放在 `data/catalogs`、`data/knowledge`、`data/enterprise`、`data/vector_stores` 和 `data/runtime`。完整说明见 `data/README.md`。
 
-克隆本仓库后不会附带企业资料和向量库（均已 gitignore）。需要自行准备 `data/enterprise/cad_samples/` 下的 STEP 模型，再按下节顺序重建索引，否则页面会提示向量库不存在。
+克隆本仓库后不会附带企业资料和向量库（均已 gitignore）。需要自行准备 `data/enterprise/cad_samples/` 下的 STEP 模型，再按下节顺序重建索引，否则检索页会提示向量库不存在。
 
-## 运行环境
+## 运行环境与配置
 
 建议使用 Python 3.12：
 
 ```powershell
-cd C:\Users\w\Desktop\machining_unified_ai
+cd C:\Users\w\Desktop\freecad\machining_unified_ai
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py --server.port 8503
+$env:HF_HUB_OFFLINE="1"; $env:TRANSFORMERS_OFFLINE="1"
+.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --host 127.0.0.1 --port 8010
 ```
-
-浏览器访问 `http://localhost:8503`。
 
 本地 `.env` 支持以下配置：
 
 ```text
+# 代码生成大模型（DeepSeek 官方，支持 deepseek-chat / deepseek-flash / deepseek-v4-pro）
 DEEPSEEK_API_KEY=...
 DEEPSEEK_MODEL=deepseek-chat
 DEEPSEEK_BASE_URL=https://api.deepseek.com
+
+# 可选：多模态 2D 工程图 / PDF 识图模型（任选其一，国内推荐 DashScope qwen-vl-max）
+VLM_API_KEY=...
+VLM_BASE_URL=...
+VLM_MODEL=qwen-vl-max
+# 或 GEMINI_API_KEY=... / DASHSCOPE_API_KEY=...
+
+# 可选：四视图 VLM 视觉审图开关（默认 0 关闭，避免额外耗时与误判；需开启请设 1）
+T2C_VISUAL_CRITIC=0
 ```
 
 日志相关环境变量（均为可选，有默认值）：
@@ -77,9 +98,19 @@ JSON 日志刻意使用 ASCII 转义（中文形如 `文字`）。日志要经�
 
 `.env`、企业资料、STEP 文件、聊天历史和向量库均已加入 `.gitignore`。
 
-## 重建索引
+## 自动化测试与完整性检查
 
-停止 Streamlit 后依次执行：
+```powershell
+# Text-to-CAD 全链路回归测试（35 项用例：沙箱、多模态图纸、OCCT 特征/孔位/腰形槽核验、DFM、API 生命周期）
+.\.venv\Scripts\python.exe -m pytest tests/test_text_to_cad.py -v
+
+# 数据库只读完整性检查（正常应为 catalog / cad_semantic / multimodal 三库条数一致）
+.\.venv\Scripts\python.exe scripts/check_databases.py
+```
+
+## 重建检索索引
+
+停止服务后依次执行：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\build_cad_catalog.py
@@ -90,26 +121,20 @@ JSON 日志刻意使用 ASCII 转义（中文形如 `文字`）。日志要经�
 
 第一步会顺带从 BOM 与人工标注清单回填设计属性并重算检索文本，因此后面三个索引必须一起重建。统一多模态索引需要本机已有 CLIP 模型，或设置 `ALLOW_CLIP_DOWNLOAD=1` 允许首次下载。
 
-重建后可执行只读完整性检查：
+## Web 前端开发与生产构建
+
+表现层为 Vue 3 + Element Plus + Three.js（`web/`），由 FastAPI 服务壳（`machining_unified/api/service.py`）单端口统一承载 Web 页面与 API。
+
+本地开发（前端热更新，代理到本机 8010 API）：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\check_databases.py
-```
-
-## Web 前端（已切换完成，2026-08-23）
-
-表现层已从 Streamlit 换成 Vue3 + Element Plus（`web/`），检索/知识/存储等底层逻辑不变，由 FastAPI 服务壳（`machining_unified/api/service.py`）单端口（8010）统一承载 Web 页面与 API。Streamlit（8503）已停用，旧 UI 代码（`app.py`/`app_pages/`/`machining_unified/ui/`）保留为历史、可随时切回。前端换栈方案与验收记录见计划文档（`docs/INDUSTRIALIZATION_PLAN.md`）§8 第十三~十七轮；检索质量优化与代码审查发现见 `docs/RETRIEVAL_QUALITY_OPTIMIZATION.md`。
-
-本地开发（前端热更新，代理到本机 API）：
-
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --port 8010
+.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --host 127.0.0.1 --port 8010
 cd web
 npm install
 npm run dev
 ```
 
-浏览器访问 `http://localhost:5173`，`vite.config.ts` 已把 `/search`、`/parts`、`/jobs`、`/healthz`、`/metrics`、`/bom`、`/catalog`、`/kg`、`/trend`、`/mesh` 代理到 `127.0.0.1:8010`。
+浏览器访问 `http://localhost:5173`，`vite.config.ts` 已将 `/api`、`/search`、`/parts`、`/jobs`、`/healthz`、`/metrics`、`/bom`、`/catalog`、`/kg`、`/trend`、`/mesh` 代理到 `127.0.0.1:8010`。
 
 生产构建（单端口，FastAPI 直接托管构建产物）：
 
@@ -117,7 +142,7 @@ npm run dev
 cd web
 npm run build
 cd ..
-.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --port 8010
+.\.venv\Scripts\python.exe -m uvicorn machining_unified.api.service:app --host 127.0.0.1 --port 8010
 ```
 
 浏览器访问 `http://127.0.0.1:8010` 即可；`web/dist` 不存在时服务壳会安静跳过前端挂载，仍以纯 API 模式启动。`web/node_modules`、`web/dist` 已加入 `.gitignore`，`web/package-lock.json` 需要提交以锁定依赖版本。

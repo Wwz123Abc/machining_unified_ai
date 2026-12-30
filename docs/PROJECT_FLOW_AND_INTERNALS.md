@@ -59,11 +59,12 @@ flowchart TD
 14. `snippet_tslot` — 高阶 T 型槽工作台 API（`machining_cad.t_slot_profile`）
 15. `snippet_assembly` — 多零件装配体规范（`Compound` + `.label`）
 
-### 2.4 检索打分规则
-* **正则精准命中**：`+3` 分（*已知待修：Python 正则 `\b` 在中文旁边不触发，后续需替换为 ASCII 负向环视*）
+### 2.4 检索打分规则与建模策略库
+* **正则精准命中**：`+3` 分（全部英数型号已采用 ASCII 负向环视，完美支持中文混排如 `"4040铝型材带2个M6沉头孔"`）
 * **长关键词命中（长度 ≥ 3）**：`+2` 分
 * **短关键词命中**：`+1` 分
-* 按总分降序取前 `max_snippets = 4` 条。
+* 按总分降序取前 `max_snippets = 4` 条（受 `2200` 字符预算控制）。
+* **13 项建模策略知识库（`MODELING_STRATEGY_KB`）**：同步检索优先/备用几何构造方法（如开口卷筒、L 形弯杆、螺旋弹簧、反面沉孔、腰形槽等），供首次生成与第二轮策略切换修复使用。
 
 ---
 
@@ -111,7 +112,7 @@ flowchart TD
 1. **AST 静态安检**：`ast.parse(code)` 扫描语法树，限制长度 ≤ `65,536` 字符，强制 `import` 白名单，禁用 `open`/`eval`/`exec`/`__import__`/`getattr` 及 `__class__`/`__globals__` 等反射属性。
 2. **SHA-256 指纹 LRU 缓存**：用 `code + params + part_name` 计算 24 位哈希；命中则直接复用 `_build_cache/<指纹>/` 下的成品（上限 100 条），**0ms 秒回**。
 3. **一次性派工单 `request.json`**：为避免超长代码和中文/引号撑爆 `stdin` 管道，主进程将任务写进临时 `request.json`，只往常驻子进程管道里发路径 JSON；用完后 `TemporaryDirectory` 自动销毁 `request.json` 与 `result.json`。
-4. **常驻热核子进程（Warm Worker）**：后台长期保持一个已导入 `build123d` 的子进程（将重算耗时从 `2~6s` 压到 **`0.2~0.8s`**），配有 5 道保险：背压限流 `BoundedSemaphore(8)`、超时 `35s` 强杀重启、每 50 单主动轮换防内存泄漏、5 分钟空闲自动释放内存、断管自动重连。
+4. **常驻热核子进程（Warm Worker）**：后台长期保持一个已导入 `build123d` / `nanocct` 的子进程（将重算耗时从 `2~6s` 压到 **`0.2~0.8s`**），配有 5 道保险：背压限流 `BoundedSemaphore`（可通过 `T2C_MAX_QUEUE` 配置）、超时 `60s` 强杀重启、每 50 单主动轮换防内存泄漏、空闲自动释放内存（`T2C_WORKER_IDLE_TTL`）、断管自动重连。
 5. **静音 `exec()` + 参数规整 + 调用 `build()`**：
    * `redirect_stdout(io.StringIO())` 捂住脚本里的 `print()`，防止污染 JSON 通信管道；
    * **`exec(compile(code, "<cad_model.py>", "exec"), namespace)`**：把“死文字”字符串 `code` 执行进隔离字典 `namespace`，在内存里**造出活字典 `PARAMS` 和活函数 `build()`**（这一步仍是纯 Python，尚未碰到 C++）；
@@ -154,12 +155,13 @@ flowchart TD
 
 ---
 
-## 七、环节 6：硬校验、三层自愈、VLM 审图与 DFM 评分
+## 七、环节 6：硬校验、两阶段自愈、可选 VLM 审图与 DFM 评分
 
-### 7.1 三层自愈闭环（`service.py:381-405`，`MAX_REPAIR_ATTEMPTS = 2`）
+### 7.1 错误分类与两阶段自愈闭环（`service.py`，`MAX_REPAIR_ATTEMPTS = 2`）
 1. **编译报错**：语法或 API 错误 → 将 `error` + `traceback` 喂回 `repair_cad_code()` 自动修复；
-2. **隐性几何缺陷**：拦截 `solids == 0`、`solids > 1`（非装配体意图时的悬空碎片）、`is_valid == False`；
-3. **可选 VLM 四视图审图（`visual_critic.py`）**：将主/左/俯/等轴测 PNG 发给视觉大模型（优先 `VLM_API_KEY` → `DASHSCOPE_API_KEY (qwen-vl-max)` → 回退 `GEMINI_API_KEY` 默认 `gemini-3.5-flash-lite`）。*实测 `gemini-3.5-flash-lite` 本地识图 `4.17s OK`；国内线上建议用 `qwen-vl-max`。*
+2. **隐性几何与特征级硬核验**：拦截 `solids == 0`、`solids > 1`（非装配体意图时的悬空碎片或孔径切穿立板）、`is_valid == False`、装配体实体穿模干涉，以及图纸结构化规格核验（外包尺寸、竖直/水平轴孔数、盲孔深、显式 XY 孔位、正反面沉孔方向、Z 平台分层、L 弯杆圆环关系）；
+3. **两阶段修复策略**：第 1 轮执行局部精准修复（`local_fix`），若同类错误延续则第 2 轮自动切换备用建模策略（`switch_strategy`），全程携带完整融合规格与结构化尺寸；
+4. **可选 VLM 四视图审图（`visual_critic.py`）**：**默认关闭（`T2C_VISUAL_CRITIC=0`）**以避免额外耗时与误判打回；如需开启请在 `.env` 设置 `T2C_VISUAL_CRITIC=1`（支持 `VLM_API_KEY` / `DASHSCOPE_API_KEY (qwen-vl-max)` / `GEMINI_API_KEY`）。
 
 ### 7.2 DFM 工艺体检评分（`dfm.py`，满分 `100` 分，纯规则 0 毫秒）
 | 检查项 | 条件 | 扣分 | 级别 |
@@ -170,6 +172,7 @@ flowchart TD
 | 等效壁厚偏薄 | `2 × volume ÷ surface_area < 1.5 mm` | `-15` | `warn` |
 | 细长比过高 | `max_dim ÷ min_dim > 25.0` | `-10` | `warn` |
 | 深孔深径比 | 任意圆柱孔 `深度 ÷ 直径 > 5.0` | `-10` | `warn` |
+| 被切残的非完整圆柱孔 | `partial_holes` 非空（已自动豁免标准腰形槽与水平轴轴承孔） | `-15` | `warn` |
 | CNC 内直角棱边 | `sharp_internal_edges > 0` | `-5` | `warn` |
 
 ---
