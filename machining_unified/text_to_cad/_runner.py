@@ -348,8 +348,42 @@ def _detect_assembly_interferences(
     return clashes[:15]
 
 
+def _classify_cylinder_internal(face: Any) -> bool | None:
+    """判断圆柱面是否为内孔/内腔（concave -> True）或外轴/凸柱/外圆弧（convex -> False）。
+
+    原理：在圆柱面上取采样点 p 与实体外法向 n（OCCT/build123d 已考虑面拓扑方向），
+    计算从旋转轴指向 p 的径向向量 rad：
+    - 若 n·rad < 0（外法向指向轴心），说明实体在圆柱外侧 -> 内孔/内腔（去料）；
+    - 若 n·rad > 0（外法向背离轴心），说明实体在圆柱内侧 -> 外轴/凸柱（加料）。
+    """
+    ax = getattr(face, "axis_of_rotation", None)
+    if ax is None or getattr(ax, "direction", None) is None or getattr(ax, "position", None) is None:
+        return None
+    try:
+        p = face.position_at(0.5, 0.5)
+        n = face.normal_at(p)
+    except Exception:
+        try:
+            p = face.center()
+            n = face.normal_at()
+        except Exception:
+            return None
+    try:
+        d = ax.direction.normalized()
+        v = p - ax.position
+        rad = v - d * v.dot(d)
+        if float(rad.length) <= 1e-6:
+            return None
+        dot = float(rad.dot(n))
+        if abs(dot) <= 1e-6:
+            return None
+        return bool(dot < 0.0)
+    except Exception:
+        return None
+
+
 def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
-    """基于最终 B-Rep 实体提取结构化几何审图事实：孔表、腰形槽、残缺孔、Z 分层、圆柱/圆环弯头/圆锥特征。"""
+    """基于最终 B-Rep 实体提取结构化几何审图事实：内孔表、腰形槽、残缺孔、Z 分层、圆柱/圆环弯头/圆锥特征及覆盖率元数据。"""
     facts: dict[str, Any] = {
         "hole_summary": [],
         "slot_summary": [],
@@ -358,14 +392,45 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
         "cylinders_summary": [],
         "torus_summary": [],
         "cones_summary": [],
+        "audit_coverage": {
+            "faces_total": 0,
+            "faces_scanned": 0,
+            "faces_truncated": False,
+            "z_layers_total": 0,
+            "z_layers_truncated": False,
+            "hole_groups_total": 0,
+            "hole_centers_truncated": False,
+            "slots_total": 0,
+            "slots_truncated": False,
+            "partial_holes_total": 0,
+            "partial_holes_truncated": False,
+            "cylinders_total": 0,
+            "cylinders_truncated": False,
+            "torus_total": 0,
+            "torus_truncated": False,
+            "cones_total": 0,
+            "cones_truncated": False,
+        },
     }
     try:
         from collections import defaultdict
         from build123d import GeomType
 
+        max_audit_faces = 4000
+        max_z_layers = 32
+        max_hole_centers = 128
+        max_slots = 64
+        max_partial = 32
+        max_cyls = 128
+        max_toruses = 32
+        max_cones = 32
+
+        all_faces = list(shape.faces())
+        scanned_faces = all_faces[:max_audit_faces]
+
         # 1. 水平面 Z 分层统计（判断特征位于正面 Z_max 还是背面 Z_min，以及是否存在沉孔台肩/槽底）
         z_buckets: dict[float, list[float]] = defaultdict(list)
-        for face in list(shape.faces())[:400]:
+        for face in scanned_faces:
             if face.geom_type != GeomType.PLANE:
                 continue
             try:
@@ -378,6 +443,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     z_buckets[z_val].append(area)
             except Exception:
                 continue
+        total_z_layers = len(z_buckets)
         for z_val in sorted(z_buckets.keys()):
             areas = z_buckets[z_val]
             facts["z_face_layers"].append(
@@ -387,18 +453,18 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     "total_area_mm2": round(sum(areas), 1),
                 }
             )
-        if len(facts["z_face_layers"]) > 12:
+        if len(facts["z_face_layers"]) > max_z_layers:
             # 保留最底、最顶及总面积最大的中间层
             layers = facts["z_face_layers"]
-            middle = sorted(layers[1:-1], key=lambda x: x["total_area_mm2"], reverse=True)[:10]
+            middle = sorted(layers[1:-1], key=lambda x: x["total_area_mm2"], reverse=True)[: max_z_layers - 2]
             middle.sort(key=lambda x: x["z_mm"])
             facts["z_face_layers"] = [layers[0], *middle, layers[-1]]
 
-        # 2. 圆柱面盘点：按同轴中心 (x, y) + 直径聚合完整孔，识别腰形槽（成对半圆 + 平行直壁），并捕获被槽壁/边缘切残的半圆孔
-        # 先收集竖直平面直壁，供腰形槽（Slot）识别豁免使用
+        # 2. 内孔圆柱面盘点：严格区分内孔（is_internal!=False）与外轴/凸柱（is_internal==False），
+        #    按同轴中心 (x, y) + 直径聚合完整内孔，识别腰形槽（成对半圆 + 平行直壁），并捕获被槽壁/边缘切残的半圆孔
         vert_planes: list[dict[str, Any]] = []
         cyl_groups: list[dict[str, Any]] = []
-        for face in list(shape.faces())[:400]:
+        for face in scanned_faces:
             gt = face.geom_type
             if gt == GeomType.PLANE:
                 try:
@@ -430,6 +496,10 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
             if gt != GeomType.CYLINDER:
                 continue
             try:
+                # 排除外轴、外凸台、法兰外圆与外倒圆角，避免加料外圆柱误计入内孔/残缺孔
+                is_internal = _classify_cylinder_internal(face)
+                if is_internal is False:
+                    continue
                 r = float(getattr(face, "radius", 0.0) or 0.0)
                 if r <= 0.2:
                     continue
@@ -486,6 +556,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                             "z0": z0,
                             "z1": z1,
                             "area": area,
+                            "is_internal": is_internal,
                         }
                     )
             except Exception:
@@ -604,26 +675,32 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                 }
             )
 
+        any_hole_centers_truncated = False
         for d_mm in sorted(by_diameter.keys()):
             items = by_diameter[d_mm]
             z_min = round(min(it["z0"] for it in items), 1)
             z_max = round(max(it["z1"] for it in items), 1)
+            centers_trunc = len(items) > max_hole_centers
+            if centers_trunc:
+                any_hole_centers_truncated = True
             facts["hole_summary"].append(
                 {
                     "diameter_mm": d_mm,
                     "count": len(items),
                     "z_range": [z_min, z_max],
-                    "centers_xy": [[round(it["cx"], 2), round(it["cy"], 2)] for it in items[:32]],
+                    "centers_xy": [[round(it["cx"], 2), round(it["cy"], 2)] for it in items[:max_hole_centers]],
+                    "is_internal": True,
+                    "centers_truncated": centers_trunc,
                 }
             )
-        facts["slot_summary"] = slot_summary[:16]
-        facts["partial_holes"] = partial_holes[:12]
+        facts["slot_summary"] = slot_summary[:max_slots]
+        facts["partial_holes"] = partial_holes[:max_partial]
 
-        # 3. 通用圆柱面（含水平/竖直轴，供弯杆水平段中心高度、销轴、套筒验收）、圆环弯头面与圆锥面提取
+        # 3. 通用圆柱面（含水平/竖直轴及内外属性 is_internal，供弯杆、销轴、套筒与水平轴承孔验收）、圆环弯头面与圆锥面提取
         cyls_all: list[dict[str, Any]] = []
         toruses: list[dict[str, Any]] = []
         cones: list[dict[str, Any]] = []
-        for face in list(shape.faces())[:400]:
+        for face in scanned_faces:
             gt = face.geom_type
             try:
                 fbb = face.bounding_box()
@@ -633,6 +710,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                     r = float(getattr(face, "radius", 0.0) or 0.0)
                     if r <= 0.25 or area < 2.0:
                         continue
+                    is_internal = _classify_cylinder_internal(face)
                     ax = getattr(face, "axis_of_rotation", None)
                     adir = ax.direction if ax is not None else None
                     dx = round(float(adir.X), 3) if adir is not None else 0.0
@@ -654,6 +732,7 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
                             "span_mm": round(span, 2),
                             "z_range": [round(float(fbb.min.Z), 2), round(float(fbb.max.Z), 2)],
                             "area_mm2": area,
+                            "is_internal": is_internal,
                         }
                     )
                 elif gt == GeomType.TORUS and area >= 1.0:
@@ -694,9 +773,28 @@ def _extract_geometry_audit_facts(shape: Any) -> dict[str, Any]:
         cyls_all.sort(key=lambda x: x["area_mm2"], reverse=True)
         toruses.sort(key=lambda x: x["area_mm2"], reverse=True)
         cones.sort(key=lambda x: x["area_mm2"], reverse=True)
-        facts["cylinders_summary"] = cyls_all[:24]
-        facts["torus_summary"] = toruses[:12]
-        facts["cones_summary"] = cones[:12]
+        facts["cylinders_summary"] = cyls_all[:max_cyls]
+        facts["torus_summary"] = toruses[:max_toruses]
+        facts["cones_summary"] = cones[:max_cones]
+        facts["audit_coverage"] = {
+            "faces_total": len(all_faces),
+            "faces_scanned": len(scanned_faces),
+            "faces_truncated": len(scanned_faces) < len(all_faces),
+            "z_layers_total": total_z_layers,
+            "z_layers_truncated": total_z_layers > len(facts["z_face_layers"]),
+            "hole_groups_total": len(by_diameter),
+            "hole_centers_truncated": any_hole_centers_truncated,
+            "slots_total": len(slot_summary),
+            "slots_truncated": len(slot_summary) > max_slots,
+            "partial_holes_total": len(partial_holes),
+            "partial_holes_truncated": len(partial_holes) > max_partial,
+            "cylinders_total": len(cyls_all),
+            "cylinders_truncated": len(cyls_all) > max_cyls,
+            "torus_total": len(toruses),
+            "torus_truncated": len(toruses) > max_toruses,
+            "cones_total": len(cones),
+            "cones_truncated": len(cones) > max_cones,
+        }
     except Exception:
         pass
     return facts
@@ -758,7 +856,9 @@ def _extract_dfm_features(shape: Any) -> dict[str, Any]:
     try:
         from build123d import GeomType
 
-        for face in list(shape.faces().filter_by(GeomType.CYLINDER))[:200]:
+        for face in list(shape.faces().filter_by(GeomType.CYLINDER))[:2000]:
+            if _classify_cylinder_internal(face) is False:
+                continue
             radius = getattr(face, "radius", None)
             if radius is None or float(radius) <= 0.2:
                 continue

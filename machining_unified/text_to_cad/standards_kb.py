@@ -696,11 +696,13 @@ def retrieve_modeling_strategies(
     *,
     prefer_fallback: bool = False,
     max_items: int = 4,
+    failed_diagnostics: list[dict[str, object]] | None = None,
 ) -> tuple[str, list[str]]:
-    """根据用户描述与结构化特征分解，自动检索建模策略知识库。
+    """根据用户描述、结构化特征分解与失败诊断信息，精准检索建模策略知识库。
 
     - prefer_fallback=False（首次生成 / 局部修复）：输出优先建模策略与关键约束；
-    - prefer_fallback=True（同类错误二修切换策略）：输出备用建模策略，引导模型更换构造方法。
+    - prefer_fallback=True（同类错误二修切换策略）：输出备用建模策略，引导模型更换构造方法；
+    - failed_diagnostics（可选）：仅注入与失败特征直接相关的策略词，避免无关策略污染 Prompt。
     """
     extra_tokens: list[str] = [prompt or ""]
     if isinstance(extracted_dims, dict):
@@ -709,13 +711,75 @@ def retrieve_modeling_strategies(
                 extra_tokens.append(str(feat.get("feature_type") or ""))
                 extra_tokens.append(str(feat.get("name") or ""))
                 extra_tokens.append(str(feat.get("part") or ""))
-        if extracted_dims.get("holes"):
-            extra_tokens.append("沉头孔 阵列孔")
+        holes = extracted_dims.get("holes") or []
+        if isinstance(holes, list):
+            for h in holes:
+                if not isinstance(h, dict):
+                    continue
+                htype = str(h.get("type") or "").strip().lower()
+                cb_dia = h.get("counterbore_diameter")
+                side = str(h.get("side") or "").strip().lower()
+                pos = h.get("positions")
+                try:
+                    cnt = int(h.get("count") or (len(pos) if isinstance(pos, list) else 0) or 1)
+                except (TypeError, ValueError):
+                    cnt = 1
+                if htype == "counterbore" or (cb_dia is not None and cb_dia not in (0, 0.0, "")):
+                    extra_tokens.append("沉头孔")
+                    if side in ("bottom", "back", "反面", "底面"):
+                        extra_tokens.append("反面")
+                elif htype == "countersink":
+                    extra_tokens.append("锥形沉孔 countersink")
+                if cnt >= 3 or h.get("pcd") or h.get("pattern"):
+                    extra_tokens.append("阵列孔")
+        platforms = extracted_dims.get("platform_heights") or []
+        if isinstance(platforms, list) and len(platforms) >= 2:
+            extra_tokens.append("多台阶")
+
+    diag_tokens: list[str] = []
+    if isinstance(failed_diagnostics, list):
+        _diag_type_map = {
+            "counterbore": "沉头孔",
+            "countersink": "锥形沉孔 countersink",
+            "hole_position": "阵列孔",
+            "platform": "多台阶",
+            "bend": "弯杆 弯头",
+            "cone": "圆锥",
+            "slot": "腰形槽",
+            "split_sleeve": "开口卷筒",
+            "ring_groove": "圆环槽",
+            "spring": "螺旋弹簧",
+        }
+        for d in failed_diagnostics:
+            if not isinstance(d, dict):
+                continue
+            if str(d.get("status") or "").lower() not in ("fail", "error", ""):
+                continue
+            ft = str(d.get("feature_type") or "").strip().lower()
+            mapped = _diag_type_map.get(ft)
+            if mapped:
+                diag_tokens.append(mapped)
+            elif ft and ft not in ("bounding_box", "hole", "through", "blind"):
+                diag_tokens.append(ft)
+            reason = str(d.get("reason") or "")
+            if "反面沉孔" in reason:
+                diag_tokens.append("沉头孔 反面")
+            elif "沉孔" in reason:
+                diag_tokens.append("沉头孔")
+            elif "腰形槽" in reason or "腰型槽" in reason:
+                diag_tokens.append("腰形槽")
+            elif "弯头" in reason or "弯杆" in reason:
+                diag_tokens.append("弯杆 弯头")
+
     expanded = _normalize_query(" ".join(extra_tokens)).lower()
+    diag_expanded = _normalize_query(" ".join(diag_tokens)).lower() if diag_tokens else ""
 
     scored: list[tuple[int, int, ModelingStrategy]] = []
     for idx, st in enumerate(_MODELING_STRATEGIES):
         score = sum((2 if len(kw) >= 3 else 1) for kw in st.keywords if kw in expanded)
+        if diag_expanded:
+            # 对失败诊断直接命中的特征策略加权，确保修复阶段精准优先召回故障特征策略
+            score += sum((4 if len(kw) >= 3 else 2) for kw in st.keywords if kw in diag_expanded)
         if score > 0:
             scored.append((score, -idx, st))
 

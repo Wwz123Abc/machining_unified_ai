@@ -469,8 +469,11 @@ def repair_cad_code(
     repair_mode: str = "local_fix",
     repair_guidance: str = "",
     strategy_context: str = "",
+    target_feature_id: str | None = None,
+    failed_diagnostics: list[dict[str, Any]] | None = None,
+    improvement_note: str = "",
 ) -> tuple[str, str]:
-    """将沙箱执行错误反馈给 LLM，按错误分类执行「局部定向修复」或「切换备用建模策略」自愈。"""
+    """将沙箱执行错误反馈给 LLM，按错误分类与特征级偏差收敛情况执行「局部定向修复」或「切换备用建模策略」自愈。"""
     cfg = resolve_model_config(model_id)
     dims_block = format_extracted_dims_for_prompt(extracted_dims)
     req_content = f"用户需求：{original_prompt}"
@@ -481,6 +484,8 @@ def repair_cad_code(
     diag_lines: list[str] = []
     if error_category:
         diag_lines.append(f"- 错误根因分类：{error_category}")
+    if target_feature_id:
+        diag_lines.append(f"- 当前主故障特征 ID：`{target_feature_id}`")
     if repair_mode == "switch_strategy":
         diag_lines.append(
             "- 修复模式：**切换备用建模策略**（上一次局部修复未能解决同类几何/构造问题，请放弃原有失败构造方法，改用下方备用建模方法重写故障特征；装配体中未出错的零件子函数请保持不变）。"
@@ -489,8 +494,22 @@ def repair_cad_code(
         diag_lines.append(
             "- 修复模式：**局部定向修复**（优先精准修正报错对应的局部特征或零件函数，避免改动已正确构建的其他零件）。"
         )
+    if improvement_note:
+        diag_lines.append(f"- 修复收敛追踪：{improvement_note}")
     if repair_guidance:
         diag_lines.append(f"- 针对性修复指引：{repair_guidance}")
+    if isinstance(failed_diagnostics, list) and failed_diagnostics:
+        f_items: list[str] = []
+        for d in failed_diagnostics[:5]:
+            if not isinstance(d, dict):
+                continue
+            fid = d.get("feature_id") or "unknown"
+            tgt = d.get("target")
+            meas = d.get("measured")
+            dlt = d.get("delta")
+            f_items.append(f"  * `{fid}`: target={tgt}, measured={meas}, delta={dlt}")
+        if f_items:
+            diag_lines.append("- 结构化特征偏差明细：\n" + "\n".join(f_items))
     if diag_lines:
         fix_body = f"{fix_body}\n\n【自动错误诊断与修复策略】\n" + "\n".join(diag_lines)
     if strategy_context:

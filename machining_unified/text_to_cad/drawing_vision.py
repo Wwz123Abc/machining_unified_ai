@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -702,27 +703,272 @@ def format_extracted_dims_for_prompt(extracted_dims: dict[str, Any] | None) -> s
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+def build_unified_feature_view(extracted_dims: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """在现有 extracted_dims 上生成轻量级统一特征视图（向后兼容旧版会话 JSON，不修改原字典）。
+
+    为外包体、孔组、平台台阶、零件级几何特征及装配体分配稳定的 ``feature_id``、``operation``（add/cut）与 ``source``。
+    """
+    if not isinstance(extracted_dims, dict) or not extracted_dims:
+        return []
+
+    view: list[dict[str, Any]] = []
+    bbox = extracted_dims.get("bounding_box")
+    if isinstance(bbox, dict):
+        view.append(
+            {
+                "feature_id": str(bbox.get("feature_id") or "bbox_main"),
+                "feature_type": "bounding_box",
+                "operation": str(bbox.get("operation") or "add"),
+                "source": str(bbox.get("source") or "unknown"),
+                "high_confidence": _is_high_confidence(bbox),
+                "spec": bbox,
+            }
+        )
+
+    for idx, h in enumerate(extracted_dims.get("holes") or [], start=1):
+        if not isinstance(h, dict):
+            continue
+        htype = str(h.get("type") or "hole").strip().lower() or "hole"
+        view.append(
+            {
+                "feature_id": str(h.get("feature_id") or f"hole_{idx}"),
+                "feature_type": htype,
+                "operation": str(h.get("operation") or "cut"),
+                "source": str(h.get("source") or "unknown"),
+                "high_confidence": _is_high_confidence(h),
+                "spec": h,
+            }
+        )
+
+    for idx, item in enumerate(extracted_dims.get("platform_heights") or [], start=1):
+        if not isinstance(item, dict) or item.get("z_mm") is None:
+            continue
+        view.append(
+            {
+                "feature_id": str(item.get("feature_id") or f"platform_{idx}"),
+                "feature_type": "platform",
+                "operation": str(item.get("operation") or "add"),
+                "source": str(item.get("source") or "unknown"),
+                "high_confidence": _is_high_confidence(item),
+                "spec": item,
+            }
+        )
+
+    _cut_feature_types = {"ring_groove", "groove", "slot", "pocket", "hole", "keyway", "cutout"}
+    for idx, feat in enumerate(extracted_dims.get("features") or [], start=1):
+        if not isinstance(feat, dict):
+            continue
+        ftype = str(feat.get("feature_type") or "").strip().lower()
+        if not ftype:
+            continue
+        default_op = "cut" if ftype in _cut_feature_types else "add"
+        view.append(
+            {
+                "feature_id": str(feat.get("feature_id") or f"feature_{ftype}_{idx}"),
+                "feature_type": ftype,
+                "operation": str(feat.get("operation") or default_op),
+                "source": str(feat.get("source") or "unknown"),
+                "high_confidence": _is_high_confidence(feat),
+                "spec": feat,
+            }
+        )
+
+    target_parts = extracted_dims.get("parts")
+    if isinstance(target_parts, list) and len(target_parts) >= 2:
+        view.append(
+            {
+                "feature_id": "assembly_parts",
+                "feature_type": "assembly",
+                "operation": "add",
+                "source": "drawing_annotation",
+                "high_confidence": True,
+                "spec": {"count": len(target_parts)},
+            }
+        )
+
+    return view
+
+
+def _match_points_one_to_one(
+    target_pts: list[tuple[float, float]],
+    measured_pts: list[tuple[float, float]],
+    *,
+    tol: float = 1.2,
+) -> dict[str, Any]:
+    """基于匈牙利算法（最小权二分匹配）对目标孔位与实测孔位执行严格一对一最小偏差分配。
+
+    特性：
+    - 每个实测孔至多被一个目标孔消费（彻底杜绝两个不同目标孔同时命中同一个实测孔的假通过）；
+    - 在最大化 tol 容差内匹配数量的前提下，最小化总欧氏位置偏差。
+    """
+    n = len(target_pts)
+    m = len(measured_pts)
+    if n == 0:
+        return {
+            "matched_pairs": [],
+            "unmatched_targets": [],
+            "total_deviation_mm": 0.0,
+            "max_deviation_mm": 0.0,
+            "unmatched_min_dist_mm": 0.0,
+        }
+
+    unmatched_cost = 1e6
+    cols = m + n
+    cost: list[list[float]] = []
+    for tx, ty in target_pts:
+        row: list[float] = []
+        for mx, my in measured_pts:
+            dist = math.hypot(mx - tx, my - ty)
+            row.append(dist if dist <= tol else unmatched_cost * 2.0 + dist)
+        row.extend([unmatched_cost] * n)
+        cost.append(row)
+
+    u = [0.0] * (n + 1)
+    v = [0.0] * (cols + 1)
+    p = [0] * (cols + 1)
+    way = [0] * (cols + 1)
+
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (cols + 1)
+        used = [False] * (cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            row_cost = cost[i0 - 1]
+            for j in range(1, cols + 1):
+                if not used[j]:
+                    cur = row_cost[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    assignment: dict[int, int] = {}
+    for j in range(1, cols + 1):
+        if p[j] > 0:
+            assignment[p[j] - 1] = j - 1
+
+    matched_pairs: list[tuple[int, int, float]] = []
+    unmatched_targets: list[int] = []
+    for i in range(n):
+        col = assignment.get(i, m)
+        if col < m and cost[i][col] <= tol + 1e-9:
+            matched_pairs.append((i, col, round(cost[i][col], 4)))
+        else:
+            unmatched_targets.append(i)
+
+    total_dev = sum(d for _, _, d in matched_pairs)
+    max_dev = max((d for _, _, d in matched_pairs), default=0.0)
+    unmatched_dists: list[float] = []
+    if unmatched_targets and measured_pts:
+        for ti in unmatched_targets:
+            tx, ty = target_pts[ti]
+            unmatched_dists.append(min(math.hypot(mx - tx, my - ty) for mx, my in measured_pts))
+    unmatched_max = max(unmatched_dists) if unmatched_dists else 0.0
+
+    return {
+        "matched_pairs": matched_pairs,
+        "unmatched_targets": unmatched_targets,
+        "total_deviation_mm": round(total_dev, 4),
+        "max_deviation_mm": round(max_dev, 4),
+        "unmatched_min_dist_mm": round(unmatched_max, 4),
+    }
+
+
 def verify_metrics_against_spec_detailed(
     metrics: dict[str, Any],
     extracted_dims: dict[str, Any] | None,
-) -> dict[str, list[str]]:
-    """用 OCCT 实测几何指标对图纸高置信度目标做确定性核验，明确区分 passed / issues / unverified。"""
+) -> dict[str, Any]:
+    """用 OCCT 实测几何指标对图纸高置信度目标做确定性核验，返回 passed/issues/unverified 及统一特征视图与结构化诊断。"""
     passed: list[str] = []
     issues: list[str] = []
     unverified: list[str] = []
+    unified_features = build_unified_feature_view(extracted_dims)
+    diagnostics: list[dict[str, Any]] = []
+
+    def _add_diag(
+        *,
+        feature_id: str,
+        feature_type: str,
+        operation: str,
+        status: str,
+        target: Any,
+        measured: Any,
+        delta: float | None,
+        reason: str,
+    ) -> None:
+        diagnostics.append(
+            {
+                "feature_id": feature_id,
+                "feature_type": feature_type,
+                "operation": operation,
+                "status": status,
+                "target": target,
+                "measured": measured,
+                "delta": round(float(delta), 4) if delta is not None else None,
+                "reason": reason,
+            }
+        )
 
     if not isinstance(extracted_dims, dict) or not extracted_dims:
-        return {"passed": passed, "issues": issues, "unverified": unverified}
+        return {
+            "passed": passed,
+            "issues": issues,
+            "unverified": unverified,
+            "features": unified_features,
+            "diagnostics": diagnostics,
+        }
 
     measured_bbox = metrics.get("bbox_mm") or {}
     datum = extracted_dims.get("datum") or {}
     up_axis = str(datum.get("up_axis") or "Z").upper()
+    audit = metrics.get("geometry_audit") or {}
+    coverage = audit.get("audit_coverage") if isinstance(audit.get("audit_coverage"), dict) else {}
+    faces_truncated = bool(coverage.get("faces_truncated"))
+    hole_centers_truncated = bool(coverage.get("hole_centers_truncated"))
+    cylinders_truncated = bool(coverage.get("cylinders_truncated"))
+    z_layers_truncated = bool(coverage.get("z_layers_truncated"))
+    torus_truncated = bool(coverage.get("torus_truncated"))
+    cones_truncated = bool(coverage.get("cones_truncated"))
 
     # 1. 外包尺寸（支持三向完整核验、单轴高度独立核验、以及显式 tolerance_mm）
     target_bbox = extracted_dims.get("bounding_box")
     if isinstance(target_bbox, dict):
+        bbox_fid = str(target_bbox.get("feature_id") or "bbox_main")
         if not _is_high_confidence(target_bbox):
-            unverified.append("外包尺寸未标记高置信度来源（待确认），未执行硬性拦截")
+            msg = "外包尺寸未标记高置信度来源（待确认），未执行硬性拦截"
+            unverified.append(msg)
+            _add_diag(
+                feature_id=bbox_fid,
+                feature_type="bounding_box",
+                operation="add",
+                status="unverified",
+                target=target_bbox,
+                measured=measured_bbox,
+                delta=None,
+                reason=msg,
+            )
         else:
             explicit_tol: float | None = None
             if target_bbox.get("tolerance_mm") is not None:
@@ -749,42 +995,120 @@ def verify_metrics_against_spec_detailed(
                     m_sorted = sorted([m_x, m_y, m_z])
                     diffs = [abs(a - b) for a, b in zip(t_sorted, m_sorted)]
                     tols = [_tol_for(t) for t in t_sorted]
+                    max_diff = max(diffs)
                     if any(d > tol for d, tol in zip(diffs, tols)):
-                        issues.append(
+                        msg = (
                             f"外包尺寸与图纸标注不符：要求 {t_l:g}×{t_w:g}×{t_h:g} mm，"
                             f"OCCT 实测为 {m_x:g}×{m_y:g}×{m_z:g} mm，请按目标外包尺寸修正。"
                         )
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=bbox_fid,
+                            feature_type="bounding_box",
+                            operation="add",
+                            status="fail",
+                            target={"length": t_l, "width": t_w, "height": t_h},
+                            measured={"x": m_x, "y": m_y, "z": m_z},
+                            delta=max_diff,
+                            reason=msg,
+                        )
                     elif up_axis == "Z" and abs(m_z - t_h) > _tol_for(t_h):
-                        issues.append(
+                        z_diff = abs(m_z - t_h)
+                        msg = (
                             f"零件 Z 向总高度与要求不符：目标高度 {t_h:g} mm，实测 Z={m_z:g} mm，请核对摆放方向或拉伸高度。"
                         )
-                    else:
-                        passed.append(f"外包尺寸符合（实测 {m_x:g}×{m_y:g}×{m_z:g} mm）")
-                elif t_h is not None and t_h > 0 and up_axis == "Z" and m_z is not None:
-                    # 局部尺寸（仅指定高度且已知高度轴 Z）独立核验
-                    if abs(m_z - t_h) > _tol_for(t_h):
-                        issues.append(
-                            f"零件 Z 向总高度与要求不符：目标高度 {t_h:g} mm，实测 Z={m_z:g} mm，请修正高度。"
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=f"{bbox_fid}_z",
+                            feature_type="bounding_box",
+                            operation="add",
+                            status="fail",
+                            target=t_h,
+                            measured=m_z,
+                            delta=z_diff,
+                            reason=msg,
                         )
                     else:
-                        passed.append(f"Z 向高度符合（实测 {m_z:g} mm）")
+                        msg = f"外包尺寸符合（实测 {m_x:g}×{m_y:g}×{m_z:g} mm）"
+                        passed.append(msg)
+                        _add_diag(
+                            feature_id=bbox_fid,
+                            feature_type="bounding_box",
+                            operation="add",
+                            status="pass",
+                            target={"length": t_l, "width": t_w, "height": t_h},
+                            measured={"x": m_x, "y": m_y, "z": m_z},
+                            delta=max_diff,
+                            reason=msg,
+                        )
+                elif t_h is not None and t_h > 0 and up_axis == "Z" and m_z is not None:
+                    z_diff = abs(m_z - t_h)
+                    if z_diff > _tol_for(t_h):
+                        msg = f"零件 Z 向总高度与要求不符：目标高度 {t_h:g} mm，实测 Z={m_z:g} mm，请修正高度。"
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=f"{bbox_fid}_z",
+                            feature_type="bounding_box",
+                            operation="add",
+                            status="fail",
+                            target=t_h,
+                            measured=m_z,
+                            delta=z_diff,
+                            reason=msg,
+                        )
+                    else:
+                        msg = f"Z 向高度符合（实测 {m_z:g} mm）"
+                        passed.append(msg)
+                        _add_diag(
+                            feature_id=f"{bbox_fid}_z",
+                            feature_type="bounding_box",
+                            operation="add",
+                            status="pass",
+                            target=t_h,
+                            measured=m_z,
+                            delta=z_diff,
+                            reason=msg,
+                        )
                 else:
-                    unverified.append("外包尺寸缺少完整三向目标或实测数据，未核验")
+                    msg = "外包尺寸缺少完整三向目标或实测数据，未核验"
+                    unverified.append(msg)
+                    _add_diag(
+                        feature_id=bbox_fid,
+                        feature_type="bounding_box",
+                        operation="add",
+                        status="unverified",
+                        target=target_bbox,
+                        measured=measured_bbox,
+                        delta=None,
+                        reason=msg,
+                    )
             except (TypeError, ValueError):
-                unverified.append("外包尺寸数值格式异常，未核验")
+                msg = "外包尺寸数值格式异常，未核验"
+                unverified.append(msg)
+                _add_diag(
+                    feature_id=bbox_fid,
+                    feature_type="bounding_box",
+                    operation="add",
+                    status="unverified",
+                    target=target_bbox,
+                    measured=measured_bbox,
+                    delta=None,
+                    reason=msg,
+                )
 
-    # 2. 孔特征核验（按组非重复消费实测孔，防止多组同径孔重复计数；支持盲孔深度与完整孔表多孔核验）
-    audit = metrics.get("geometry_audit") or {}
+    # 2. 孔特征核验（严格过滤外轴/凸柱 + 逐孔一对一最小偏差匹配 + 覆盖率截断降级为 unverified）
     hole_summary = audit.get("hole_summary") or []
     target_holes = extracted_dims.get("holes") or []
     if isinstance(target_holes, list) and target_holes:
         if not isinstance(hole_summary, list):
             unverified.append("缺少 OCCT 孔特征实测表，未核验孔数量与孔深")
         else:
-            # 构造可消费的实测孔池（每个实测孔只允许被匹配一次；同时纳入竖直孔 hole_summary 与水平轴圆柱孔）
+            # 构造可消费的实测内孔池（过滤外轴/凸柱 is_internal==False；每个实测孔与中心点至多被匹配一次）
             pool: list[dict[str, Any]] = []
             for m in hole_summary:
                 if not isinstance(m, dict):
+                    continue
+                if m.get("is_internal") is False:
                     continue
                 try:
                     d_mm = float(m.get("diameter_mm") or 0.0)
@@ -802,22 +1126,32 @@ def verify_metrics_against_spec_detailed(
                             z_span = abs(zb1 - zb0)
                         except (TypeError, ValueError):
                             z_span = None
-                    centers_xy = m.get("centers_xy") if isinstance(m.get("centers_xy"), list) else []
+                    raw_centers = m.get("centers_xy") if isinstance(m.get("centers_xy"), list) else []
+                    avail_centers: list[tuple[float, float]] = []
+                    for cxy in raw_centers:
+                        if isinstance(cxy, (list, tuple)) and len(cxy) == 2:
+                            try:
+                                avail_centers.append((float(cxy[0]), float(cxy[1])))
+                            except (TypeError, ValueError):
+                                continue
                     pool.append(
                         {
                             "diameter_mm": d_mm,
                             "remaining": cnt,
                             "z_span": z_span,
                             "z_bounds": z_bounds,
-                            "centers_xy": centers_xy,
+                            "available_centers": avail_centers,
+                            "centers_truncated": bool(m.get("centers_truncated")),
                         }
                     )
 
-            # 补充水平轴圆柱孔（如沿 X/Y 贯穿的气缸主孔、侧面气口孔），按同轴去重后加入孔池，避免水平孔被误判为 0 个
+            # 补充水平轴内孔（如沿 X/Y 贯穿的气缸主孔、侧面气口孔），严格排除外轴/外拱（is_internal==False）
             cyls_all_for_holes = audit.get("cylinders_summary") or []
             horiz_dedup: list[dict[str, Any]] = []
             for c in cyls_all_for_holes:
                 if not isinstance(c, dict):
+                    continue
+                if c.get("is_internal") is False:
                     continue
                 ax = c.get("axis")
                 ctr = c.get("center")
@@ -833,7 +1167,7 @@ def verify_metrics_against_spec_detailed(
                     continue
                 if d_mm <= 0.5 or span_mm < 1.0:
                     continue
-                # 过滤掉 90° 倒角圆角面（面积远小于完整圆柱），仅保留半圆以上有效水平孔/轴
+                # 过滤掉 90° 倒角圆角面（面积远小于完整圆柱），仅保留半圆以上有效水平孔
                 full_area = 3.14159265 * d_mm * span_mm
                 if area_mm2 < 0.35 * full_area:
                     continue
@@ -854,39 +1188,148 @@ def verify_metrics_against_spec_detailed(
                 if not dup:
                     horiz_dedup.append({"is_x": is_x, "diameter_mm": d_mm, "u": p_u, "v": p_v, "span_mm": span_mm})
             for hc in horiz_dedup:
-                pool.append({"diameter_mm": hc["diameter_mm"], "remaining": 1, "z_span": hc["span_mm"]})
+                pool.append(
+                    {
+                        "diameter_mm": hc["diameter_mm"],
+                        "remaining": 1,
+                        "z_span": hc["span_mm"],
+                        "z_bounds": None,
+                        "available_centers": [],
+                        "centers_truncated": False,
+                    }
+                )
 
-            cb_pool: list[dict[str, Any]] = [dict(x) for x in pool]
+            cb_pool: list[dict[str, Any]] = [
+                {
+                    **x,
+                    "available_centers": list(x.get("available_centers") or []),
+                }
+                for x in pool
+            ]
             total_expected_holes = 0
             m_z_full = float(measured_bbox.get("z") or 0.0) if measured_bbox.get("z") is not None else 0.0
 
-            def _consume(buckets: list[dict[str, Any]], dia: float, need: int) -> tuple[int, list[float], list[tuple[float, float]], list[list[float]]]:
+            def _consume(
+                buckets: list[dict[str, Any]],
+                dia: float,
+                need: int,
+            ) -> tuple[int, list[float], list[tuple[float, float]]]:
                 got = 0
                 spans: list[float] = []
                 bounds_list: list[tuple[float, float]] = []
-                centers_list: list[list[float]] = []
-                # 按直径最接近顺序消费
                 for b in sorted(buckets, key=lambda x: abs(x["diameter_mm"] - dia)):
                     if abs(b["diameter_mm"] - dia) <= 0.4 and b["remaining"] > 0:
                         take = min(need - got, b["remaining"])
                         b["remaining"] -= take
+                        if b.get("available_centers"):
+                            del b["available_centers"][:take]
                         got += take
                         if b.get("z_span") is not None:
                             spans.append(b["z_span"])
                         if b.get("z_bounds") is not None:
                             bounds_list.append(b["z_bounds"])
-                        for cxy in (b.get("centers_xy") or []):
-                            if isinstance(cxy, (list, tuple)) and len(cxy) == 2:
-                                centers_list.append([float(cxy[0]), float(cxy[1])])
                         if got >= need:
                             break
-                return got, spans, bounds_list, centers_list
+                return got, spans, bounds_list
+
+            def _consume_with_positions(
+                buckets: list[dict[str, Any]],
+                dia: float,
+                exp_pts: list[tuple[float, float]],
+            ) -> tuple[int, list[float], list[tuple[float, float]], dict[str, Any] | None, bool]:
+                """对含显式坐标的孔组先执行全局一对一最小偏差分配并按孔消费，再对剩余数量按直径补齐计数。"""
+                need = len(exp_pts)
+                compat_indices = [
+                    bi
+                    for bi, b in enumerate(buckets)
+                    if abs(b["diameter_mm"] - dia) <= 0.4 and b["remaining"] > 0
+                ]
+                cand_entries: list[tuple[int, int, float, float]] = []
+                any_c_trunc = False
+                for bi in compat_indices:
+                    b = buckets[bi]
+                    if b.get("centers_truncated"):
+                        any_c_trunc = True
+                    for ci, (mx, my) in enumerate(b.get("available_centers") or []):
+                        cand_entries.append((bi, ci, mx, my))
+
+                if not cand_entries:
+                    got, spans, bounds_list = _consume(buckets, dia, need)
+                    return got, spans, bounds_list, None, any_c_trunc
+
+                m_x_full = float(measured_bbox.get("x") or 0.0)
+                m_y_full = float(measured_bbox.get("y") or 0.0)
+                candidate_shifts = [(0.0, 0.0)]
+                if m_x_full > 0 and m_y_full > 0:
+                    candidate_shifts.extend(
+                        [
+                            (-m_x_full / 2.0, -m_y_full / 2.0),
+                            (m_x_full / 2.0, m_y_full / 2.0),
+                        ]
+                    )
+                measured_xy = [(mx, my) for _, _, mx, my in cand_entries]
+                best_match: dict[str, Any] | None = None
+                for sx, sy in candidate_shifts:
+                    shifted = [(ex + sx, ey + sy) for ex, ey in exp_pts]
+                    res_m = _match_points_one_to_one(shifted, measured_xy, tol=1.2)
+                    if best_match is None:
+                        best_match = res_m
+                    else:
+                        cur_key = (len(res_m["unmatched_targets"]), res_m["total_deviation_mm"])
+                        best_key = (len(best_match["unmatched_targets"]), best_match["total_deviation_mm"])
+                        if cur_key < best_key:
+                            best_match = res_m
+                    if len(best_match["unmatched_targets"]) == 0 and best_match["total_deviation_mm"] <= 1e-4:
+                        break
+
+                assert best_match is not None
+                spans: list[float] = []
+                bounds_list: list[tuple[float, float]] = []
+                by_bucket_remove: dict[int, list[int]] = {}
+                for _, m_idx, _ in best_match["matched_pairs"]:
+                    bi, ci, _, _ = cand_entries[m_idx]
+                    by_bucket_remove.setdefault(bi, []).append(ci)
+
+                got = 0
+                for bi, c_indices in by_bucket_remove.items():
+                    b = buckets[bi]
+                    take = min(len(c_indices), b["remaining"])
+                    b["remaining"] -= take
+                    got += take
+                    for ci in sorted(c_indices[:take], reverse=True):
+                        if 0 <= ci < len(b["available_centers"]):
+                            del b["available_centers"][ci]
+                    if b.get("z_span") is not None:
+                        spans.append(b["z_span"])
+                    if b.get("z_bounds") is not None:
+                        bounds_list.append(b["z_bounds"])
+
+                if got < need:
+                    extra_got, extra_spans, extra_bounds = _consume(buckets, dia, need - got)
+                    got += extra_got
+                    spans.extend(extra_spans)
+                    bounds_list.extend(extra_bounds)
+
+                return got, spans, bounds_list, best_match, any_c_trunc
 
             for idx, h in enumerate(target_holes, start=1):
                 if not isinstance(h, dict):
                     continue
+                fid = str(h.get("feature_id") or f"hole_{idx}")
+                htype = str(h.get("type") or "hole").strip().lower() or "hole"
                 if not _is_high_confidence(h):
-                    unverified.append(f"孔组 #{idx} 未标记高置信度来源（待确认），未执行硬性拦截")
+                    msg = f"孔组 #{idx} 未标记高置信度来源（待确认），未执行硬性拦截"
+                    unverified.append(msg)
+                    _add_diag(
+                        feature_id=fid,
+                        feature_type=htype,
+                        operation="cut",
+                        status="unverified",
+                        target=h,
+                        measured=None,
+                        delta=None,
+                        reason=msg,
+                    )
                     continue
                 try:
                     t_dia = float(h.get("diameter"))
@@ -896,50 +1339,126 @@ def verify_metrics_against_spec_detailed(
                 if t_dia <= 0 or t_cnt <= 0:
                     continue
                 total_expected_holes += t_cnt
-                matched_cnt, spans, _, matched_centers = _consume(pool, t_dia, t_cnt)
-                if matched_cnt < t_cnt:
-                    issues.append(
-                        f"孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{t_dia:g}mm 孔，但剩余可用 OCCT 实测匹配孔仅 {matched_cnt} 个，请补全对应孔位与孔径。"
+
+                exp_pos = h.get("positions")
+                exp_pts: list[tuple[float, float]] = []
+                if isinstance(exp_pos, list) and len(exp_pos) == t_cnt and 1 <= len(exp_pos) <= 64:
+                    try:
+                        exp_pts = [
+                            (float(pt[0]), float(pt[1]))
+                            for pt in exp_pos
+                            if isinstance(pt, (list, tuple)) and len(pt) == 2
+                        ]
+                    except (TypeError, ValueError):
+                        exp_pts = []
+
+                xy_match_res: dict[str, Any] | None = None
+                bucket_centers_trunc = False
+                if len(exp_pts) == t_cnt:
+                    matched_cnt, spans, _, xy_match_res, bucket_centers_trunc = _consume_with_positions(
+                        pool, t_dia, exp_pts
                     )
                 else:
-                    passed.append(f"孔组 #{idx}（{t_cnt}× Ø{t_dia:g}mm）数量符合")
-                    # 显式孔位 XY 坐标核验（自动兼容中心原点与左下角原点，拦截错位/误镜像）
-                    exp_pos = h.get("positions")
-                    if (
-                        isinstance(exp_pos, list)
-                        and len(exp_pos) == t_cnt
-                        and 1 <= len(exp_pos) <= 24
-                        and len(matched_centers) >= t_cnt
-                    ):
-                        try:
-                            exp_pts = [(float(pt[0]), float(pt[1])) for pt in exp_pos if isinstance(pt, (list, tuple)) and len(pt) == 2]
-                            if len(exp_pts) == t_cnt:
-                                m_x_full = float(measured_bbox.get("x") or 0.0)
-                                m_y_full = float(measured_bbox.get("y") or 0.0)
-                                candidate_shifts = [(0.0, 0.0)]
-                                if m_x_full > 0 and m_y_full > 0:
-                                    candidate_shifts.extend([
-                                        (-m_x_full / 2.0, -m_y_full / 2.0),
-                                        (m_x_full / 2.0, m_y_full / 2.0),
-                                    ])
-                                best_unmatched = t_cnt
-                                for sx, sy in candidate_shifts:
-                                    unmatched = 0
-                                    for ex, ey in exp_pts:
-                                        tx, ty = ex + sx, ey + sy
-                                        if not any(((mx - tx) ** 2 + (my - ty) ** 2) ** 0.5 <= 1.2 for mx, my in matched_centers):
-                                            unmatched += 1
-                                    best_unmatched = min(best_unmatched, unmatched)
-                                    if best_unmatched == 0:
-                                        break
-                                if best_unmatched > 0:
-                                    issues.append(
-                                        f"孔位坐标偏差（第 {idx} 组 Ø{t_dia:g}mm）：有 {best_unmatched}/{t_cnt} 个孔未命中图纸指定 XY 坐标，请按精确坐标表修正孔位（切勿擅自对称镜像）。"
-                                    )
-                        except (TypeError, ValueError):
-                            pass
+                    matched_cnt, spans, _ = _consume(pool, t_dia, t_cnt)
+
+                if matched_cnt < t_cnt:
+                    if faces_truncated or cylinders_truncated:
+                        msg = (
+                            f"孔组 #{idx}（{t_cnt}× Ø{t_dia:g}mm）仅测得 {matched_cnt} 个，"
+                            "但几何审图面/圆柱存在截断，降级为待确认（unverified）"
+                        )
+                        unverified.append(msg)
+                        _add_diag(
+                            feature_id=fid,
+                            feature_type=htype,
+                            operation="cut",
+                            status="unverified",
+                            target=t_cnt,
+                            measured=matched_cnt,
+                            delta=float(t_cnt - matched_cnt),
+                            reason=msg,
+                        )
+                    else:
+                        msg = (
+                            f"孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{t_dia:g}mm 孔，"
+                            f"但剩余可用 OCCT 实测匹配孔仅 {matched_cnt} 个，请补全对应孔位与孔径。"
+                        )
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=fid,
+                            feature_type=htype,
+                            operation="cut",
+                            status="fail",
+                            target=t_cnt,
+                            measured=matched_cnt,
+                            delta=float(t_cnt - matched_cnt),
+                            reason=msg,
+                        )
+                else:
+                    msg_ok = f"孔组 #{idx}（{t_cnt}× Ø{t_dia:g}mm）数量符合"
+                    passed.append(msg_ok)
+                    _add_diag(
+                        feature_id=fid,
+                        feature_type=htype,
+                        operation="cut",
+                        status="pass",
+                        target=t_cnt,
+                        measured=matched_cnt,
+                        delta=0.0,
+                        reason=msg_ok,
+                    )
+                    # 显式孔位 XY 坐标一对一核验（防多目标复用同一实测孔）
+                    if len(exp_pts) == t_cnt and xy_match_res is not None:
+                        unmatched_cnt = len(xy_match_res["unmatched_targets"])
+                        if unmatched_cnt > 0:
+                            if faces_truncated or hole_centers_truncated or bucket_centers_trunc:
+                                msg_u = (
+                                    f"孔组 #{idx}（Ø{t_dia:g}mm）坐标中心存在截断，{unmatched_cnt}/{t_cnt} 个未匹配孔降级为待确认"
+                                )
+                                unverified.append(msg_u)
+                                _add_diag(
+                                    feature_id=f"{fid}_xy",
+                                    feature_type="hole_position",
+                                    operation="cut",
+                                    status="unverified",
+                                    target=exp_pts,
+                                    measured=None,
+                                    delta=xy_match_res["unmatched_min_dist_mm"] or float(unmatched_cnt),
+                                    reason=msg_u,
+                                )
+                            else:
+                                xy_delta = (
+                                    xy_match_res["unmatched_min_dist_mm"]
+                                    if xy_match_res["unmatched_min_dist_mm"] > 0
+                                    else float(unmatched_cnt)
+                                )
+                                msg_xy = (
+                                    f"孔位坐标偏差（第 {idx} 组 Ø{t_dia:g}mm）：一对一匹配有 {unmatched_cnt}/{t_cnt} 个孔未命中图纸指定 XY 坐标，"
+                                    "请按精确坐标表修正孔位（切勿擅自对称镜像或重叠打孔）。"
+                                )
+                                issues.append(msg_xy)
+                                _add_diag(
+                                    feature_id=f"{fid}_xy",
+                                    feature_type="hole_position",
+                                    operation="cut",
+                                    status="fail",
+                                    target=t_cnt,
+                                    measured=t_cnt - unmatched_cnt,
+                                    delta=xy_delta,
+                                    reason=msg_xy,
+                                )
+                        else:
+                            _add_diag(
+                                feature_id=f"{fid}_xy",
+                                feature_type="hole_position",
+                                operation="cut",
+                                status="pass",
+                                target=t_cnt,
+                                measured=t_cnt,
+                                delta=xy_match_res["max_deviation_mm"],
+                                reason=f"孔组 #{idx} XY 坐标一对一匹配通过（最大偏差 {xy_match_res['max_deviation_mm']:.2f}mm）",
+                            )
                     # 盲孔深度核验
-                    htype = str(h.get("type") or "").strip().lower()
                     t_depth_raw = h.get("depth")
                     if htype == "blind" and t_depth_raw is not None:
                         try:
@@ -948,13 +1467,50 @@ def verify_metrics_against_spec_detailed(
                             t_depth = 0.0
                         if t_depth > 0:
                             if not spans:
-                                unverified.append(f"孔组 #{idx}（盲孔深 {t_depth:g}mm）缺少实测孔深数据，未核验")
-                            elif all(abs(sp - t_depth) > max(0.8, 0.12 * t_depth) for sp in spans):
-                                span_desc = "/".join(f"{s:g}mm" for s in spans[:3])
-                                through_note = "（已打穿）" if (m_z_full > 0 and any(s >= m_z_full - 0.5 for s in spans)) else ""
-                                issues.append(
-                                    f"盲孔深度与要求不符（第 {idx} 组 Ø{t_dia:g}mm）：要求盲孔深 {t_depth:g}mm，OCCT 实测孔深为 {span_desc}{through_note}，请修正盲孔深度。"
+                                msg_u = f"孔组 #{idx}（盲孔深 {t_depth:g}mm）缺少实测孔深数据，未核验"
+                                unverified.append(msg_u)
+                                _add_diag(
+                                    feature_id=f"{fid}_depth",
+                                    feature_type="blind_hole_depth",
+                                    operation="cut",
+                                    status="unverified",
+                                    target=t_depth,
+                                    measured=None,
+                                    delta=None,
+                                    reason=msg_u,
                                 )
+                            else:
+                                best_span = min(spans, key=lambda sp: abs(sp - t_depth))
+                                depth_delta = abs(best_span - t_depth)
+                                if depth_delta > max(0.8, 0.12 * t_depth):
+                                    span_desc = "/".join(f"{s:g}mm" for s in spans[:3])
+                                    through_note = "（已打穿）" if (m_z_full > 0 and any(s >= m_z_full - 0.5 for s in spans)) else ""
+                                    msg_d = (
+                                        f"盲孔深度与要求不符（第 {idx} 组 Ø{t_dia:g}mm）：要求盲孔深 {t_depth:g}mm，"
+                                        f"OCCT 实测孔深为 {span_desc}{through_note}，请修正盲孔深度。"
+                                    )
+                                    issues.append(msg_d)
+                                    _add_diag(
+                                        feature_id=f"{fid}_depth",
+                                        feature_type="blind_hole_depth",
+                                        operation="cut",
+                                        status="fail",
+                                        target=t_depth,
+                                        measured=best_span,
+                                        delta=depth_delta,
+                                        reason=msg_d,
+                                    )
+                                else:
+                                    _add_diag(
+                                        feature_id=f"{fid}_depth",
+                                        feature_type="blind_hole_depth",
+                                        operation="cut",
+                                        status="pass",
+                                        target=t_depth,
+                                        measured=best_span,
+                                        delta=depth_delta,
+                                        reason=f"孔组 #{idx} 盲孔深度符合（实测 {best_span:g}mm）",
+                                    )
 
                 cb_dia_raw = h.get("counterbore_diameter")
                 if cb_dia_raw is not None:
@@ -965,34 +1521,124 @@ def verify_metrics_against_spec_detailed(
                     # 物理合理性防呆：若识别出的沉孔直径 > 2.6×通孔径（如把 Ø3.3 孔深 10.1 误认成 Ø10.1 沉孔），
                     # 降级为待确认而非死磕硬拦截，避免陷入物理上不可能满足的修复死循环
                     if cb_dia > t_dia and cb_dia > 2.6 * t_dia:
-                        unverified.append(
+                        msg_u = (
                             f"孔组 #{idx} 识别到异常偏大沉孔 Ø{cb_dia:g}mm（远超通孔 Ø{t_dia:g}mm 的 2.6 倍，疑似将孔深符号 ⤓ 误识别为沉孔），已跳过硬拦截"
                         )
+                        unverified.append(msg_u)
+                        _add_diag(
+                            feature_id=f"{fid}_cb",
+                            feature_type="counterbore",
+                            operation="cut",
+                            status="unverified",
+                            target=cb_dia,
+                            measured=None,
+                            delta=None,
+                            reason=msg_u,
+                        )
                     elif cb_dia > t_dia:
-                        cb_cnt, _, cb_bounds, _ = _consume(cb_pool, cb_dia, t_cnt)
+                        cb_cnt, _, cb_bounds = _consume(cb_pool, cb_dia, t_cnt)
                         if cb_cnt < t_cnt:
-                            issues.append(
-                                f"沉孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{cb_dia:g}mm 沉孔，但剩余可用 OCCT 实测匹配沉孔仅 {cb_cnt} 个，请补齐沉孔特征。"
-                            )
+                            if faces_truncated or cylinders_truncated:
+                                msg_u = (
+                                    f"沉孔组 #{idx}（{t_cnt}× Ø{cb_dia:g}mm）仅测得 {cb_cnt} 个，"
+                                    "但几何审图存在截断，降级为待确认（unverified）"
+                                )
+                                unverified.append(msg_u)
+                                _add_diag(
+                                    feature_id=f"{fid}_cb",
+                                    feature_type="counterbore",
+                                    operation="cut",
+                                    status="unverified",
+                                    target=t_cnt,
+                                    measured=cb_cnt,
+                                    delta=float(t_cnt - cb_cnt),
+                                    reason=msg_u,
+                                )
+                            else:
+                                msg_cb = (
+                                    f"沉孔数量不足（第 {idx} 组）：要求 {t_cnt} 个 Ø{cb_dia:g}mm 沉孔，"
+                                    f"但剩余可用 OCCT 实测匹配沉孔仅 {cb_cnt} 个，请补齐沉孔特征。"
+                                )
+                                issues.append(msg_cb)
+                                _add_diag(
+                                    feature_id=f"{fid}_cb",
+                                    feature_type="counterbore",
+                                    operation="cut",
+                                    status="fail",
+                                    target=t_cnt,
+                                    measured=cb_cnt,
+                                    delta=float(t_cnt - cb_cnt),
+                                    reason=msg_cb,
+                                )
                         else:
                             # 正反面沉孔方向核验（防止图纸“反面沉孔”被挖到顶面 Z=T）
                             side_raw = str(h.get("side") or "").strip().lower()
+                            side_wrong = False
                             if side_raw in ("bottom", "back", "反面", "底面") and cb_bounds and m_z_full > 0:
                                 if all(b0 > 0.8 and b1 >= m_z_full - 0.8 for b0, b1 in cb_bounds):
-                                    issues.append(
-                                        f"反面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从底面(Z=0)向上加工反面沉孔，但 OCCT 实测沉孔位于顶面(Z={m_z_full:g}mm)，请改用 Cylinder 从 Z=-1 向上切除。"
+                                    side_wrong = True
+                                    msg_s = (
+                                        f"反面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从底面(Z=0)向上加工反面沉孔，"
+                                        f"但 OCCT 实测沉孔位于顶面(Z={m_z_full:g}mm)，请改用 Cylinder 从 Z=-1 向上切除。"
+                                    )
+                                    issues.append(msg_s)
+                                    _add_diag(
+                                        feature_id=f"{fid}_cb_side",
+                                        feature_type="counterbore",
+                                        operation="cut",
+                                        status="fail",
+                                        target="bottom",
+                                        measured="top",
+                                        delta=m_z_full,
+                                        reason=msg_s,
                                     )
                             elif side_raw in ("top", "front", "正面", "顶面") and cb_bounds and m_z_full > 0:
                                 if all(b0 <= 0.8 and b1 < m_z_full - 0.8 for b0, b1 in cb_bounds):
-                                    issues.append(
-                                        f"正面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从顶面(Z={m_z_full:g}mm)向下加工正面沉孔，但 OCCT 实测沉孔位于底面(Z=0)，请修正加工面。"
+                                    side_wrong = True
+                                    msg_s = (
+                                        f"正面沉孔方向错误（第 {idx} 组 Ø{cb_dia:g}mm）：图纸要求从顶面(Z={m_z_full:g}mm)向下加工正面沉孔，"
+                                        "但 OCCT 实测沉孔位于底面(Z=0)，请修正加工面。"
                                     )
+                                    issues.append(msg_s)
+                                    _add_diag(
+                                        feature_id=f"{fid}_cb_side",
+                                        feature_type="counterbore",
+                                        operation="cut",
+                                        status="fail",
+                                        target="top",
+                                        measured="bottom",
+                                        delta=m_z_full,
+                                        reason=msg_s,
+                                    )
+                            if not side_wrong:
+                                _add_diag(
+                                    feature_id=f"{fid}_cb",
+                                    feature_type="counterbore",
+                                    operation="cut",
+                                    status="pass",
+                                    target=t_cnt,
+                                    measured=cb_cnt,
+                                    delta=0.0,
+                                    reason=f"沉孔组 #{idx}（{t_cnt}× Ø{cb_dia:g}mm）符合",
+                                )
 
             if extracted_dims.get("complete_hole_table") is True:
                 leftover = sum(b["remaining"] for b in pool)
                 if leftover > 0:
-                    issues.append(
-                        f"存在多余未定义孔特征：图纸完整孔表要求 {total_expected_holes} 个孔，但 OCCT 额外测得 {leftover} 个未声明孔，请核对移除多余开孔。"
+                    msg_ex = (
+                        f"存在多余未定义孔特征：图纸完整孔表要求 {total_expected_holes} 个孔，"
+                        f"但 OCCT 额外测得 {leftover} 个未声明孔，请核对移除多余开孔。"
+                    )
+                    issues.append(msg_ex)
+                    _add_diag(
+                        feature_id="holes_extra",
+                        feature_type="hole",
+                        operation="cut",
+                        status="fail",
+                        target=total_expected_holes,
+                        measured=total_expected_holes + leftover,
+                        delta=float(leftover),
+                        reason=msg_ex,
                     )
 
     # 3. 平台/台阶 Z 高度分层核验
@@ -1007,27 +1653,89 @@ def verify_metrics_against_spec_detailed(
                         measured_zs.append(float(zl["z_mm"]))
                     except (TypeError, ValueError):
                         pass
-        for item in target_platforms:
+        for idx, item in enumerate(target_platforms, start=1):
             if not isinstance(item, dict) or item.get("z_mm") is None:
                 continue
+            pfid = str(item.get("feature_id") or f"platform_{idx}")
             if not _is_high_confidence(item):
-                unverified.append(f"平台 Z={item.get('z_mm')}mm 未标记高置信度来源（待确认），未执行硬性拦截")
+                msg = f"平台 Z={item.get('z_mm')}mm 未标记高置信度来源（待确认），未执行硬性拦截"
+                unverified.append(msg)
+                _add_diag(
+                    feature_id=pfid,
+                    feature_type="platform",
+                    operation="add",
+                    status="unverified",
+                    target=item.get("z_mm"),
+                    measured=None,
+                    delta=None,
+                    reason=msg,
+                )
                 continue
             try:
                 t_z = float(item["z_mm"])
             except (TypeError, ValueError):
                 continue
             if not measured_zs:
-                unverified.append(f"平台 Z={t_z:g}mm 缺少 OCCT 水平面分层实测数据，未核验")
-                continue
-            if not any(abs(mz - t_z) <= 0.6 for mz in measured_zs):
-                lbl = str(item.get("label") or "").strip()
-                lbl_str = f"（{lbl}）" if lbl else ""
-                issues.append(
-                    f"平台高度与图纸不符：要求 Z={t_z:g}mm{lbl_str}，但 OCCT 实测水平面分层为 {[round(z, 2) for z in measured_zs[:8]]}，请修正台阶高度。"
+                msg = f"平台 Z={t_z:g}mm 缺少 OCCT 水平面分层实测数据，未核验"
+                unverified.append(msg)
+                _add_diag(
+                    feature_id=pfid,
+                    feature_type="platform",
+                    operation="add",
+                    status="unverified",
+                    target=t_z,
+                    measured=None,
+                    delta=None,
+                    reason=msg,
                 )
+                continue
+            closest_z = min(measured_zs, key=lambda mz: abs(mz - t_z))
+            z_delta = abs(closest_z - t_z)
+            if z_delta > 0.6:
+                if faces_truncated or z_layers_truncated:
+                    msg = f"平台 Z={t_z:g}mm 未在已采样 Z 分层中命中，但水平面存在截断，降级为待确认（unverified）"
+                    unverified.append(msg)
+                    _add_diag(
+                        feature_id=pfid,
+                        feature_type="platform",
+                        operation="add",
+                        status="unverified",
+                        target=t_z,
+                        measured=closest_z,
+                        delta=z_delta,
+                        reason=msg,
+                    )
+                else:
+                    lbl = str(item.get("label") or "").strip()
+                    lbl_str = f"（{lbl}）" if lbl else ""
+                    msg = (
+                        f"平台高度与图纸不符：要求 Z={t_z:g}mm{lbl_str}，"
+                        f"但 OCCT 实测水平面分层为 {[round(z, 2) for z in measured_zs[:8]]}，请修正台阶高度。"
+                    )
+                    issues.append(msg)
+                    _add_diag(
+                        feature_id=pfid,
+                        feature_type="platform",
+                        operation="add",
+                        status="fail",
+                        target=t_z,
+                        measured=closest_z,
+                        delta=z_delta,
+                        reason=msg,
+                    )
             else:
-                passed.append(f"平台高度 Z={t_z:g}mm 符合")
+                msg = f"平台高度 Z={t_z:g}mm 符合"
+                passed.append(msg)
+                _add_diag(
+                    feature_id=pfid,
+                    feature_type="platform",
+                    operation="add",
+                    status="pass",
+                    target=t_z,
+                    measured=closest_z,
+                    delta=z_delta,
+                    reason=msg,
+                )
 
     # 4. 零件级几何特征与空间关系核验（弯头切点/中心高度、圆柱特征、圆锥特征、装配体零件数）
     cyls_summary = audit.get("cylinders_summary") or []
@@ -1041,12 +1749,24 @@ def verify_metrics_against_spec_detailed(
             ftype = str(feat.get("feature_type") or "").strip().lower()
             if not ftype:
                 continue
+            ffid = str(feat.get("feature_id") or f"feature_{ftype}_{idx}")
+            fop = str(feat.get("operation") or ("cut" if ftype in ("ring_groove", "groove", "slot", "pocket") else "add"))
             if not _is_high_confidence(feat):
-                unverified.append(f"特征 #{idx}（{ftype}）未标记高置信度来源（待确认），未执行硬性拦截")
+                msg = f"特征 #{idx}（{ftype}）未标记高置信度来源（待确认），未执行硬性拦截"
+                unverified.append(msg)
+                _add_diag(
+                    feature_id=ffid,
+                    feature_type=ftype,
+                    operation=fop,
+                    status="unverified",
+                    target=feat,
+                    measured=None,
+                    delta=None,
+                    reason=msg,
+                )
                 continue
 
             if ftype == "bend":
-                # 弯杆/弯头几何关系核验：圆环面弯曲半径、圆心高度 center_z、以及 90° 弯后水平圆柱中心高度 end_tangent_z
                 t_r = float(feat["radius"]) if feat.get("radius") is not None else None
                 t_cz = float(feat["center_z"]) if feat.get("center_z") is not None else (
                     float(feat["start_tangent_z"]) if feat.get("start_tangent_z") is not None else None
@@ -1055,16 +1775,45 @@ def verify_metrics_against_spec_detailed(
                     (t_cz + t_r) if (t_cz is not None and t_r is not None) else None
                 )
                 if not torus_summary:
-                    issues.append(f"弯头特征缺失（特征 #{idx}）：图纸要求弯曲特征，但 OCCT 未测得圆环过渡面。")
+                    if faces_truncated or torus_truncated:
+                        msg = f"弯头特征 #{idx} 未在截断后的圆环面表中命中，降级为待确认（unverified）"
+                        unverified.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="bend",
+                            operation=fop,
+                            status="unverified",
+                            target={"radius": t_r, "center_z": t_cz},
+                            measured=None,
+                            delta=None,
+                            reason=msg,
+                        )
+                    else:
+                        msg = f"弯头特征缺失（特征 #{idx}）：图纸要求弯曲特征，但 OCCT 未测得圆环过渡面。"
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="bend",
+                            operation=fop,
+                            status="fail",
+                            target={"radius": t_r, "center_z": t_cz},
+                            measured=None,
+                            delta=t_r or 1.0,
+                            reason=msg,
+                        )
                 else:
                     matched_torus = False
+                    best_bend_err = float("inf")
                     for tor in torus_summary:
                         if not isinstance(tor, dict):
                             continue
                         mr = tor.get("major_radius_mm")
                         tc = tor.get("center") or []
-                        r_ok = (t_r is None) or (mr is not None and abs(float(mr) - t_r) <= max(0.5, 0.1 * t_r))
-                        z_ok = (t_cz is None) or (len(tc) == 3 and abs(float(tc[2]) - t_cz) <= 0.8)
+                        r_err = abs(float(mr) - t_r) if (t_r is not None and mr is not None) else 0.0
+                        z_err = abs(float(tc[2]) - t_cz) if (t_cz is not None and len(tc) == 3) else 0.0
+                        best_bend_err = min(best_bend_err, max(r_err, z_err))
+                        r_ok = (t_r is None) or (mr is not None and r_err <= max(0.5, 0.1 * t_r))
+                        z_ok = (t_cz is None) or (len(tc) == 3 and z_err <= 0.8)
                         if r_ok and z_ok:
                             matched_torus = True
                             break
@@ -1073,12 +1822,34 @@ def verify_metrics_against_spec_detailed(
                             f"R={t.get('major_radius_mm')}@Z={t.get('center', [None, None, None])[2]}"
                             for t in torus_summary[:3]
                         ]
-                        issues.append(
+                        msg = (
                             f"弯头半径或圆心高度不符（特征 #{idx}）：要求 R={t_r}mm、圆心 Z={t_cz}mm，"
                             f"OCCT 实测圆环面为 {actual_t}，请修正弯头切点与圆心坐标。"
                         )
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="bend",
+                            operation=fop,
+                            status="fail",
+                            target={"radius": t_r, "center_z": t_cz},
+                            measured=actual_t,
+                            delta=best_bend_err if math.isfinite(best_bend_err) else None,
+                            reason=msg,
+                        )
                     else:
-                        passed.append(f"弯头圆环面（R={t_r}mm, 圆心 Z={t_cz}mm）符合")
+                        msg = f"弯头圆环面（R={t_r}mm, 圆心 Z={t_cz}mm）符合"
+                        passed.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="bend",
+                            operation=fop,
+                            status="pass",
+                            target={"radius": t_r, "center_z": t_cz},
+                            measured={"radius": t_r, "center_z": t_cz},
+                            delta=best_bend_err if math.isfinite(best_bend_err) else 0.0,
+                            reason=msg,
+                        )
 
                 if t_end_z is not None and cyls_summary:
                     horiz_cyls = [
@@ -1089,45 +1860,205 @@ def verify_metrics_against_spec_detailed(
                         and abs(float(c["axis"][2])) < 0.2
                     ]
                     if not horiz_cyls:
-                        issues.append(
-                            f"弯后水平圆柱段缺失（特征 #{idx}）：要求水平段中心高度 Z={t_end_z:g}mm，但 OCCT 未测得水平圆柱段。"
-                        )
-                    elif not any(abs(float(c["center"][2]) - t_end_z) <= 0.8 for c in horiz_cyls if len(c.get("center") or []) == 3):
-                        got_zs = [c["center"][2] for c in horiz_cyls[:3] if len(c.get("center") or []) == 3]
-                        issues.append(
-                            f"弯后水平杆中心高度不符（特征 #{idx}）：要求水平段中心 Z={t_end_z:g}mm（直段+弯半径），"
-                            f"OCCT 实测水平圆柱中心 Z={got_zs}，请修正弯头连接切点。"
+                        msg = f"弯后水平圆柱段缺失（特征 #{idx}）：要求水平段中心高度 Z={t_end_z:g}mm，但 OCCT 未测得水平圆柱段。"
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=f"{ffid}_end_z",
+                            feature_type="bend",
+                            operation=fop,
+                            status="fail",
+                            target=t_end_z,
+                            measured=None,
+                            delta=t_end_z,
+                            reason=msg,
                         )
                     else:
-                        passed.append(f"弯后水平段中心高度 Z={t_end_z:g}mm 符合")
+                        valid_zs = [float(c["center"][2]) for c in horiz_cyls if len(c.get("center") or []) == 3]
+                        closest_hz = min(valid_zs, key=lambda vz: abs(vz - t_end_z)) if valid_zs else None
+                        hz_delta = abs(closest_hz - t_end_z) if closest_hz is not None else None
+                        if hz_delta is None or hz_delta > 0.8:
+                            got_zs = valid_zs[:3]
+                            msg = (
+                                f"弯后水平杆中心高度不符（特征 #{idx}）：要求水平段中心 Z={t_end_z:g}mm（直段+弯半径），"
+                                f"OCCT 实测水平圆柱中心 Z={got_zs}，请修正弯头连接切点。"
+                            )
+                            issues.append(msg)
+                            _add_diag(
+                                feature_id=f"{ffid}_end_z",
+                                feature_type="bend",
+                                operation=fop,
+                                status="fail",
+                                target=t_end_z,
+                                measured=closest_hz,
+                                delta=hz_delta,
+                                reason=msg,
+                            )
+                        else:
+                            msg = f"弯后水平段中心高度 Z={t_end_z:g}mm 符合"
+                            passed.append(msg)
+                            _add_diag(
+                                feature_id=f"{ffid}_end_z",
+                                feature_type="bend",
+                                operation=fop,
+                                status="pass",
+                                target=t_end_z,
+                                measured=closest_hz,
+                                delta=hz_delta,
+                                reason=msg,
+                            )
 
             elif ftype in ("cylinder", "pin", "rod"):
                 t_dia = float(feat["diameter"]) if feat.get("diameter") is not None else None
                 if t_dia is not None and cyls_summary:
-                    if not any(abs(float(c.get("diameter_mm") or 0.0) - t_dia) <= 0.4 for c in cyls_summary):
-                        issues.append(f"圆柱特征直径不符（特征 #{idx}）：要求 Ø{t_dia:g}mm，OCCT 未测得匹配圆柱面。")
+                    # 若为外轴/销杆（pin/rod 或 operation=add），优先匹配非内孔圆柱（兼容旧数据 is_internal=None）
+                    candidates = cyls_summary
+                    if ftype in ("pin", "rod") or feat.get("operation") == "add":
+                        ext_cands = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not True]
+                        if ext_cands:
+                            candidates = ext_cands
+                    elif feat.get("operation") == "cut":
+                        int_cands = [c for c in cyls_summary if isinstance(c, dict) and c.get("is_internal") is not False]
+                        if int_cands:
+                            candidates = int_cands
+                    dias = [float(c.get("diameter_mm") or 0.0) for c in candidates if isinstance(c, dict)]
+                    closest_d = min(dias, key=lambda d: abs(d - t_dia)) if dias else None
+                    d_delta = abs(closest_d - t_dia) if closest_d is not None else None
+                    if d_delta is None or d_delta > 0.4:
+                        if faces_truncated or cylinders_truncated:
+                            msg = f"圆柱特征 #{idx}（Ø{t_dia:g}mm）未在截断后的圆柱表中命中，降级为待确认（unverified）"
+                            unverified.append(msg)
+                            _add_diag(
+                                feature_id=ffid,
+                                feature_type=ftype,
+                                operation=fop,
+                                status="unverified",
+                                target=t_dia,
+                                measured=closest_d,
+                                delta=d_delta,
+                                reason=msg,
+                            )
+                        else:
+                            msg = f"圆柱特征直径不符（特征 #{idx}）：要求 Ø{t_dia:g}mm，OCCT 未测得匹配圆柱面。"
+                            issues.append(msg)
+                            _add_diag(
+                                feature_id=ffid,
+                                feature_type=ftype,
+                                operation=fop,
+                                status="fail",
+                                target=t_dia,
+                                measured=closest_d,
+                                delta=d_delta,
+                                reason=msg,
+                            )
                     else:
-                        passed.append(f"圆柱特征 Ø{t_dia:g}mm 符合")
+                        msg = f"圆柱特征 Ø{t_dia:g}mm 符合"
+                        passed.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type=ftype,
+                            operation=fop,
+                            status="pass",
+                            target=t_dia,
+                            measured=closest_d,
+                            delta=d_delta,
+                            reason=msg,
+                        )
                 else:
-                    unverified.append(f"圆柱特征 #{idx} 缺少直径目标或实测圆柱数据，未核验")
+                    msg = f"圆柱特征 #{idx} 缺少直径目标或实测圆柱数据，未核验"
+                    unverified.append(msg)
+                    _add_diag(
+                        feature_id=ffid,
+                        feature_type=ftype,
+                        operation=fop,
+                        status="unverified",
+                        target=t_dia,
+                        measured=None,
+                        delta=None,
+                        reason=msg,
+                    )
 
             elif ftype == "cone":
                 if not cones_summary:
-                    issues.append(f"圆锥特征缺失（特征 #{idx}）：图纸要求锥形轴端/圆锥面，但 OCCT 未测得圆锥面。")
+                    if faces_truncated or cones_truncated:
+                        msg = f"圆锥特征 #{idx} 未在截断后的圆锥表中命中，降级为待确认（unverified）"
+                        unverified.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="cone",
+                            operation=fop,
+                            status="unverified",
+                            target=1,
+                            measured=0,
+                            delta=1.0,
+                            reason=msg,
+                        )
+                    else:
+                        msg = f"圆锥特征缺失（特征 #{idx}）：图纸要求锥形轴端/圆锥面，但 OCCT 未测得圆锥面。"
+                        issues.append(msg)
+                        _add_diag(
+                            feature_id=ffid,
+                            feature_type="cone",
+                            operation=fop,
+                            status="fail",
+                            target=1,
+                            measured=0,
+                            delta=1.0,
+                            reason=msg,
+                        )
                 else:
-                    passed.append(f"圆锥特征 #{idx} 存在且已测得")
+                    msg = f"圆锥特征 #{idx} 存在且已测得"
+                    passed.append(msg)
+                    _add_diag(
+                        feature_id=ffid,
+                        feature_type="cone",
+                        operation=fop,
+                        status="pass",
+                        target=1,
+                        measured=len(cones_summary),
+                        delta=0.0,
+                        reason=msg,
+                    )
 
     target_parts = extracted_dims.get("parts")
     if isinstance(target_parts, list) and len(target_parts) >= 2:
         solids_cnt = int(metrics.get("solids") or 0)
         if solids_cnt < len(target_parts):
-            issues.append(
-                f"装配体零件数量不足：图纸分解包含 {len(target_parts)} 个独立零件，但 OCCT 仅测得 {solids_cnt} 个实体，请定位缺失零件并补建。"
+            msg = (
+                f"装配体零件数量不足：图纸分解包含 {len(target_parts)} 个独立零件，"
+                f"但 OCCT 仅测得 {solids_cnt} 个实体，请定位缺失零件并补建。"
+            )
+            issues.append(msg)
+            _add_diag(
+                feature_id="assembly_parts",
+                feature_type="assembly",
+                operation="add",
+                status="fail",
+                target=len(target_parts),
+                measured=solids_cnt,
+                delta=float(len(target_parts) - solids_cnt),
+                reason=msg,
             )
         else:
-            passed.append(f"装配体零件数符合（实测 {solids_cnt} 个实体）")
+            msg = f"装配体零件数符合（实测 {solids_cnt} 个实体）"
+            passed.append(msg)
+            _add_diag(
+                feature_id="assembly_parts",
+                feature_type="assembly",
+                operation="add",
+                status="pass",
+                target=len(target_parts),
+                measured=solids_cnt,
+                delta=0.0,
+                reason=msg,
+            )
 
-    return {"passed": passed, "issues": issues, "unverified": unverified}
+    return {
+        "passed": passed,
+        "issues": issues,
+        "unverified": unverified,
+        "features": unified_features,
+        "diagnostics": diagnostics,
+    }
 
 
 def verify_metrics_against_spec(

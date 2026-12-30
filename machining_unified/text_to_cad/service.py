@@ -36,6 +36,7 @@ from machining_unified.text_to_cad.drawing_vision import (
     load_uploaded_drawings,
     reconcile_extracted_dims_with_text,
     verify_metrics_against_spec,
+    verify_metrics_against_spec_detailed,
 )
 from machining_unified.text_to_cad.generator import (
     generate_cad_code,
@@ -680,6 +681,79 @@ def classify_cad_error(error: str, tb: str = "") -> dict[str, str]:
     }
 
 
+def _decide_repair_strategy(
+    *,
+    attempt: int,
+    err_cat: str,
+    target_feature_id: str | None,
+    measured_delta: float | None,
+    current_failed_feature_ids: list[str],
+    prev_attempt: dict[str, Any] | None,
+) -> tuple[bool, str]:
+    """根据连续两轮修复的 (error_category, target_feature_id, measured_delta) 决定是否切换备用建模策略。"""
+    hard_switch_categories = {
+        "boolean_error",
+        "zero_volume_error",
+        "sweep_error",
+        "detached_or_missing_part",
+        "fillet_error",
+        "coordinate_error",
+    }
+    severe_geometry_categories = {
+        "boolean_error",
+        "zero_volume_error",
+        "sweep_error",
+        "detached_or_missing_part",
+    }
+    if attempt < 2 or not isinstance(prev_attempt, dict):
+        return False, ""
+
+    prev_cat = prev_attempt.get("error_category")
+    prev_fid = prev_attempt.get("target_feature_id")
+    prev_delta = prev_attempt.get("measured_delta")
+
+    # 1. 连续两轮指向同一特征：依据实测偏差是否显著收敛决定继续局部微调还是切换备用策略
+    if target_feature_id and prev_fid and target_feature_id == prev_fid:
+        if (
+            measured_delta is not None
+            and prev_delta is not None
+            and float(prev_delta) > 0
+            and float(measured_delta) < float(prev_delta) * 0.7
+            and err_cat not in severe_geometry_categories
+        ):
+            return (
+                False,
+                f"上一次局部修复已显著改善特征 {target_feature_id}（偏差由 {float(prev_delta):g} 收敛至 {float(measured_delta):g}），"
+                "请沿当前构造思路继续局部微调以彻底消除残余偏差。",
+            )
+        delta_desc = (
+            f"（偏差由 {float(prev_delta):g} 变为 {float(measured_delta):g}）"
+            if (prev_delta is not None and measured_delta is not None)
+            else ""
+        )
+        return (
+            True,
+            f"上一次局部修复未能有效改善特征 {target_feature_id}{delta_desc}，已切换为备用建模策略。",
+        )
+
+    # 2. 上一轮故障特征已被修复且本轮出现新特征非严重错误：保持局部定向修复
+    if prev_fid and target_feature_id and target_feature_id != prev_fid:
+        if prev_fid not in current_failed_feature_ids and err_cat not in hard_switch_categories:
+            return (
+                False,
+                f"上一次修复已解决特征 {prev_fid}，本轮转向新故障特征 {target_feature_id} 进行局部定向修复。",
+            )
+        return (
+            True,
+            f"故障未收敛或涉及结构性几何错误（{err_cat}），已切换为备用建模策略。",
+        )
+
+    # 3. 无结构化特征 ID（如语法/API/纯布尔/视觉错误）：沿用根因分类回退判定
+    use_switch = (err_cat == prev_cat) or (err_cat in hard_switch_categories)
+    note = f"同类错误（{err_cat}）持续出现，已切换为备用建模策略。" if use_switch else ""
+    return use_switch, note
+
+
 def _run_generate_repair_loop(
     *,
     session_id: str,
@@ -707,7 +781,7 @@ def _run_generate_repair_loop(
     repair_notes: list[str] = []
     visual_audit: dict[str, Any] | None = None
     final_defect: str | None = None
-    prev_error_category: str | None = None
+    attempt_history: list[dict[str, Any]] = []
 
     while True:
         visual_audit = None
@@ -716,11 +790,17 @@ def _run_generate_repair_loop(
         # 若修复额度已用尽且所有 B-Rep 实体合法有效，则放行交付模型并在 DFM 面板醒目标红告警，绝不让用户空手报错
         clash_defect = _format_interference_defect(run) if (hard_defect is None and assembly_expected) else None
         # P0 硬门禁：每轮（包含最后一轮）都必须核对已确认的图纸结构化尺寸，绝不允许修复耗尽后静默放行尺寸错误模型
-        spec_issues = (
-            verify_metrics_against_spec(run.metrics, extracted_dims)
+        spec_report = (
+            verify_metrics_against_spec_detailed(run.metrics, extracted_dims)
             if (run.ok and hard_defect is None and extracted_dims)
-            else []
+            else None
         )
+        spec_issues = (spec_report or {}).get("issues") or []
+        spec_failed_diags = [
+            d
+            for d in ((spec_report or {}).get("diagnostics") or [])
+            if isinstance(d, dict) and d.get("status") == "fail"
+        ]
         spec_defect = f"图纸结构化尺寸核验未通过：{'；'.join(spec_issues)}" if spec_issues else None
         defect = hard_defect or (clash_defect if attempts <= MAX_REPAIR_ATTEMPTS else None) or spec_defect
         if run.ok and defect is None and vlm_enabled:
@@ -765,16 +845,22 @@ def _run_generate_repair_loop(
         tb_text = run.traceback or err_reason
         err_diag = classify_cad_error(err_reason, tb_text)
         err_cat = err_diag["category"]
-        # 第一次修复优先局部修正；第二次修复若同类错误持续或属几何/布尔/零体积/扫掠/断体故障，则切换备用建模策略
-        switch_categories = {
-            "boolean_error",
-            "zero_volume_error",
-            "sweep_error",
-            "detached_or_missing_part",
-            "fillet_error",
-            "coordinate_error",
-        }
-        use_switch = attempts >= 2 and (err_cat == prev_error_category or err_cat in switch_categories)
+
+        # 追踪本轮主故障特征 (error_category, target_feature_id, measured_delta)
+        primary_diag = spec_failed_diags[0] if spec_failed_diags else None
+        target_feature_id = str(primary_diag.get("feature_id")) if primary_diag and primary_diag.get("feature_id") else None
+        measured_delta = primary_diag.get("delta") if primary_diag else None
+        current_failed_fids = [str(d["feature_id"]) for d in spec_failed_diags if d.get("feature_id")]
+
+        prev_attempt = attempt_history[-1] if attempt_history else None
+        use_switch, improvement_note = _decide_repair_strategy(
+            attempt=attempts,
+            err_cat=err_cat,
+            target_feature_id=target_feature_id,
+            measured_delta=measured_delta,
+            current_failed_feature_ids=current_failed_fids,
+            prev_attempt=prev_attempt,
+        )
         repair_mode = "switch_strategy" if use_switch else "local_fix"
         strategy_ctx = ""
         if use_switch:
@@ -782,8 +868,17 @@ def _run_generate_repair_loop(
                 clean_prompt,
                 extracted_dims=extracted_dims,
                 prefer_fallback=True,
+                failed_diagnostics=spec_failed_diags or None,
             )
-        prev_error_category = err_cat
+        attempt_history.append(
+            {
+                "attempt": attempts,
+                "error_category": err_cat,
+                "target_feature_id": target_feature_id,
+                "measured_delta": measured_delta,
+                "failed_feature_ids": current_failed_fids,
+            }
+        )
 
         logger.info(
             "Text-to-CAD 触发自动几何纠错",
@@ -792,6 +887,8 @@ def _run_generate_repair_loop(
                 "attempt": attempts,
                 "model_id": used_model_id,
                 "error_category": err_cat,
+                "target_feature_id": target_feature_id,
+                "measured_delta": measured_delta,
                 "repair_mode": repair_mode,
                 "error": err_reason,
             },
@@ -811,6 +908,9 @@ def _run_generate_repair_loop(
                 repair_mode=repair_mode,
                 repair_guidance=err_diag["guidance"],
                 strategy_context=strategy_ctx,
+                target_feature_id=target_feature_id,
+                failed_diagnostics=spec_failed_diags or None,
+                improvement_note=improvement_note,
             )
             code = fixed_code
             repair_notes.append(fix_summary)

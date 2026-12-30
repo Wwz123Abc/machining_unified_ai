@@ -75,6 +75,8 @@ def _format_geometry_audit_for_vlm(metrics: dict[str, Any]) -> str:
     for c in cyls_all:
         if not isinstance(c, dict):
             continue
+        if c.get("is_internal") is False:
+            continue
         ax = c.get("axis") or [0, 0, 1]
         ctr = c.get("center") or [0, 0, 0]
         try:

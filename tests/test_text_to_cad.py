@@ -2280,3 +2280,289 @@ def test_expanded_dual_knowledge_base_retrieval():
     )
     assert "多台阶 / 正反面异形安装板" in fb_names, fb_names
     assert "备用建模方法" in fb_txt
+
+
+def test_p0_1_internal_hole_vs_external_shaft_distinction() -> None:
+    """P0-1：OCCT 几何审图必须严格区分内孔（is_internal=True）与外轴/凸柱/外拱（is_internal=False）。"""
+    from machining_unified.text_to_cad import drawing_vision, visual_critic
+
+    # 1. 法兰外圆 Ø100 + 外凸台 Ø30（加料）+ 中心内孔 Ø40 + 4× Ø10 螺栓孔（去料）
+    flange_boss_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    with BuildPart() as p:\n"
+        "        Cylinder(50.0, 12.0, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with Locations((0, 0, 12.0)):\n"
+        "            Cylinder(15.0, 10.0, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+        "        with Locations((0, 0, -1.0)):\n"
+        "            Cylinder(10.0, 25.0, align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)\n"
+        "        with PolarLocations(35.0, 4):\n"
+        "            with Locations((0, 0, -1.0)):\n"
+        "                Cylinder(5.0, 15.0, align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)\n"
+        "    return p.part\n"
+    )
+    # 2. 立式轴承座：外拱 Ø80（外凸）+ 水平轴承内孔 Ø52（内凹）
+    pillow_code = (
+        "from machining_cad import pillow_block_housing\n"
+        "def build(params):\n"
+        "    return pillow_block_housing(bearing_code='6205', mount_bolt='M10')\n"
+    )
+    # 3. 纯外圆销轴 Ø20（无任何内孔）
+    pin_code = (
+        "from build123d import *\n"
+        "def build(params):\n"
+        "    return Cylinder(10.0, 40.0, align=(Align.CENTER, Align.CENTER, Align.MIN))\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        r1 = execute_cad_script(flange_boss_code, Path(tmp) / "flange_boss", use_cache=False, preview_only=True)
+        assert r1.ok, r1.error
+        audit1 = r1.metrics["geometry_audit"]
+        hole_dias = {h["diameter_mm"]: h["count"] for h in audit1["hole_summary"]}
+        assert hole_dias == {10.0: 4, 20.0: 1}, hole_dias
+        assert 100.0 not in hole_dias and 30.0 not in hole_dias, hole_dias
+        cyls1 = audit1["cylinders_summary"]
+        assert any(c["diameter_mm"] == 100.0 and c["is_internal"] is False for c in cyls1), cyls1
+        assert any(c["diameter_mm"] == 30.0 and c["is_internal"] is False for c in cyls1), cyls1
+        assert any(c["diameter_mm"] == 20.0 and c["is_internal"] is True for c in cyls1), cyls1
+
+        r2 = execute_cad_script(pillow_code, Path(tmp) / "pillow", use_cache=False, preview_only=True)
+        assert r2.ok, r2.error
+        # 图纸要求 Ø80 内孔：外拱 Ø80 是 is_internal=False，绝不能误匹配为内孔
+        v_arch_as_hole = drawing_vision.verify_metrics_against_spec_detailed(
+            r2.metrics,
+            {"holes": [{"type": "through", "diameter": 80.0, "count": 1, "source": "drawing_annotation"}]},
+        )
+        assert any("孔数量不足" in x for x in v_arch_as_hole["issues"]), v_arch_as_hole
+        # 图纸要求 Ø52 水平轴承内孔：is_internal=True，必须通过
+        v_bore_ok = drawing_vision.verify_metrics_against_spec_detailed(
+            r2.metrics,
+            {"holes": [{"type": "through", "diameter": 52.0, "count": 1, "source": "drawing_annotation"}]},
+        )
+        assert v_bore_ok["issues"] == [], v_bore_ok
+        # VLM 文本中不应把外拱 Ø80 报告为水平轴承孔
+        vlm_txt = visual_critic._format_geometry_audit_for_vlm(r2.metrics)
+        assert "Ø52.0mm" in vlm_txt and "Ø80.0mm" not in vlm_txt, vlm_txt
+
+        r3 = execute_cad_script(pin_code, Path(tmp) / "pin", use_cache=False, preview_only=True)
+        assert r3.ok, r3.error
+        assert r3.metrics["geometry_audit"]["hole_summary"] == []
+        v_pin_as_hole = drawing_vision.verify_metrics_against_spec_detailed(
+            r3.metrics,
+            {"holes": [{"type": "through", "diameter": 20.0, "count": 1, "source": "drawing_annotation"}]},
+        )
+        assert any("孔数量不足" in x for x in v_pin_as_hole["issues"]), v_pin_as_hole
+        v_pin_ok = drawing_vision.verify_metrics_against_spec_detailed(
+            r3.metrics,
+            {"features": [{"feature_type": "pin", "diameter": 20.0, "source": "drawing_annotation"}]},
+        )
+        assert v_pin_ok["issues"] == [], v_pin_ok
+
+
+def test_p0_2_one_to_one_hole_matching_and_truncation_unverified() -> None:
+    """P0-2：逐孔一对一最小偏差分配（禁止两目标复用同一实测孔）+ 审图截断降级为 unverified。"""
+    from machining_unified.text_to_cad import drawing_vision
+
+    # 1. 两个相近目标孔 (0,0) 与 (0.8,0)，实测仅 (0.3,0) 与 (30,0)：
+    # 旧版 any() 会让两个目标都命中 (0.3,0) 假通过；一对一匹配必须拦截 1/2 未匹配！
+    metrics_dup_trap = {
+        "bbox_mm": {"x": 100.0, "y": 80.0, "z": 10.0},
+        "geometry_audit": {
+            "hole_summary": [
+                {
+                    "diameter_mm": 6.0,
+                    "count": 2,
+                    "z_range": [0.0, 10.0],
+                    "centers_xy": [[0.3, 0.0], [30.0, 0.0]],
+                    "is_internal": True,
+                }
+            ],
+            "audit_coverage": {"faces_truncated": False, "hole_centers_truncated": False},
+        },
+    }
+    res_trap = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_dup_trap,
+        {
+            "holes": [
+                {
+                    "type": "through",
+                    "diameter": 6.0,
+                    "count": 2,
+                    "positions": [[0.0, 0.0], [0.8, 0.0]],
+                    "source": "drawing_annotation",
+                }
+            ]
+        },
+    )
+    assert any("孔位坐标偏差" in x and "1/2" in x for x in res_trap["issues"]), res_trap
+
+    # 2. 两组同径孔独立消费各自中心点，第二组绝不能复用第一组已消费的孔位
+    metrics_two_groups = {
+        "bbox_mm": {"x": 100.0, "y": 80.0, "z": 10.0},
+        "geometry_audit": {
+            "hole_summary": [
+                {
+                    "diameter_mm": 6.0,
+                    "count": 4,
+                    "z_range": [0.0, 10.0],
+                    "centers_xy": [[-20.0, 0.0], [20.0, 0.0], [0.0, -15.0], [0.0, 15.0]],
+                    "is_internal": True,
+                }
+            ],
+        },
+    }
+    res_g_ok = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_two_groups,
+        {
+            "holes": [
+                {"type": "through", "diameter": 6.0, "count": 2, "positions": [[-20, 0], [20, 0]], "source": "drawing_annotation"},
+                {"type": "through", "diameter": 6.0, "count": 2, "positions": [[0, -15], [0, 15]], "source": "drawing_annotation"},
+            ]
+        },
+    )
+    assert res_g_ok["issues"] == [], res_g_ok
+
+    res_g_reuse = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_two_groups,
+        {
+            "holes": [
+                {"type": "through", "diameter": 6.0, "count": 2, "positions": [[-20, 0], [20, 0]], "source": "drawing_annotation"},
+                {"type": "through", "diameter": 6.0, "count": 2, "positions": [[-20, 0], [20, 0]], "source": "drawing_annotation"},
+            ]
+        },
+    )
+    assert any("孔位坐标偏差" in x for x in res_g_reuse["issues"]), res_g_reuse
+
+    # 3. 当 audit_coverage 标记截断时，未命中项必须标记 unverified 而非误报 issues
+    metrics_trunc = {
+        "bbox_mm": {"x": 100.0, "y": 80.0, "z": 10.0},
+        "geometry_audit": {
+            "hole_summary": [],
+            "z_face_layers": [{"z_mm": 0.0, "face_count": 1, "total_area_mm2": 8000.0}],
+            "audit_coverage": {
+                "faces_total": 5200,
+                "faces_scanned": 4000,
+                "faces_truncated": True,
+                "z_layers_truncated": True,
+            },
+        },
+    }
+    res_trunc = drawing_vision.verify_metrics_against_spec_detailed(
+        metrics_trunc,
+        {
+            "holes": [{"type": "through", "diameter": 6.0, "count": 4, "source": "drawing_annotation"}],
+            "platform_heights": [{"z_mm": 5.0, "source": "drawing_annotation"}],
+        },
+    )
+    assert res_trunc["issues"] == [], res_trunc
+    assert len(res_trunc["unverified"]) >= 2, res_trunc
+    assert all(d["status"] == "unverified" for d in res_trunc["diagnostics"]), res_trunc["diagnostics"]
+
+
+def test_p1_1_targeted_strategy_retrieval_and_same_feature_repair_tracking() -> None:
+    """P1-1：按实际孔型/数量/失败诊断精准检索策略 + 追踪同特征是否改善以决定二修是否切换策略。"""
+    from machining_unified.text_to_cad import standards_kb as skb
+    from machining_unified.text_to_cad.service import _decide_repair_strategy
+
+    # 1. 单通孔不得盲目召回「沉头孔」「阵列孔」
+    _, names_simple = skb.retrieve_modeling_strategies(
+        "一块矩形底板，开1个Ø10通孔",
+        extracted_dims={"holes": [{"type": "through", "diameter": 10.0, "count": 1}]},
+    )
+    assert "沉头孔" not in names_simple, names_simple
+    assert "阵列孔" not in names_simple, names_simple
+
+    # 2. 4×反面沉头孔精准召回「沉头孔」与「阵列孔」
+    _, names_cb = skb.retrieve_modeling_strategies(
+        "安装板",
+        extracted_dims={
+            "holes": [
+                {"type": "counterbore", "diameter": 6.6, "counterbore_diameter": 11.0, "side": "bottom", "count": 4}
+            ]
+        },
+    )
+    assert "沉头孔" in names_cb and "阵列孔" in names_cb, names_cb
+
+    # 3. 失败诊断定向召回弯杆策略
+    _, names_diag = skb.retrieve_modeling_strategies(
+        "金属零件",
+        prefer_fallback=True,
+        failed_diagnostics=[
+            {"feature_id": "feature_bend_1", "feature_type": "bend", "status": "fail", "reason": "弯头半径不符"}
+        ],
+    )
+    assert "L形弯杆 / 折弯销" in names_diag, names_diag
+
+    # 4. 同特征改善追踪决策
+    # 4a. 同特征偏差显著收敛（10mm -> 2mm）：保持局部修复
+    sw_imp, note_imp = _decide_repair_strategy(
+        attempt=2,
+        err_cat="dimension_error",
+        target_feature_id="bbox_main",
+        measured_delta=2.0,
+        current_failed_feature_ids=["bbox_main"],
+        prev_attempt={"error_category": "dimension_error", "target_feature_id": "bbox_main", "measured_delta": 10.0},
+    )
+    assert sw_imp is False and "显著改善" in note_imp, (sw_imp, note_imp)
+
+    # 4b. 同特征无改善（10mm -> 9.5mm）：切换备用策略
+    sw_stall, note_stall = _decide_repair_strategy(
+        attempt=2,
+        err_cat="dimension_error",
+        target_feature_id="bbox_main",
+        measured_delta=9.5,
+        current_failed_feature_ids=["bbox_main"],
+        prev_attempt={"error_category": "dimension_error", "target_feature_id": "bbox_main", "measured_delta": 10.0},
+    )
+    assert sw_stall is True and "未能有效改善" in note_stall, (sw_stall, note_stall)
+
+    # 4c. 上轮特征 hole_1 已修复，本轮转向新特征 platform_1：保持局部定向修复
+    sw_new, note_new = _decide_repair_strategy(
+        attempt=2,
+        err_cat="dimension_error",
+        target_feature_id="platform_1",
+        measured_delta=1.5,
+        current_failed_feature_ids=["platform_1"],
+        prev_attempt={"error_category": "dimension_error", "target_feature_id": "hole_1", "measured_delta": 2.0},
+    )
+    assert sw_new is False and "已解决特征 hole_1" in note_new, (sw_new, note_new)
+
+
+def test_p1_2_unified_feature_view_and_structured_diagnostics_legacy_compat() -> None:
+    """P1-2：轻量级统一特征视图（feature_id/operation/source）+ 结构化诊断 + 旧版会话 JSON 完全兼容。"""
+    from machining_unified.text_to_cad import drawing_vision
+
+    legacy_dims = {
+        "bounding_box": {"length": 80.0, "width": 50.0, "height": 12.0, "source": "drawing_annotation"},
+        "holes": [
+            {"type": "through", "diameter": 6.0, "count": 2, "source": "drawing_annotation"},
+        ],
+        "platform_heights": [{"z_mm": 6.0, "label": "中间台阶", "source": "drawing_annotation"}],
+        "features": [{"feature_type": "cone", "source": "drawing_annotation"}],
+    }
+    legacy_snapshot = json.dumps(legacy_dims, sort_keys=True)
+    view = drawing_vision.build_unified_feature_view(legacy_dims)
+    # 不修改原字典
+    assert json.dumps(legacy_dims, sort_keys=True) == legacy_snapshot
+    by_id = {f["feature_id"]: f for f in view}
+    assert by_id["bbox_main"]["operation"] == "add"
+    assert by_id["hole_1"]["operation"] == "cut"
+    assert by_id["platform_1"]["operation"] == "add"
+    assert by_id["feature_cone_1"]["operation"] == "add"
+
+    # 旧版 metrics（无 is_internal 与 audit_coverage 字段）仍正常核验并输出完整 diagnostics
+    legacy_metrics = {
+        "bbox_mm": {"x": 80.0, "y": 50.0, "z": 12.0},
+        "geometry_audit": {
+            "hole_summary": [{"diameter_mm": 6.0, "count": 1, "z_range": [0.0, 12.0]}],
+            "z_face_layers": [{"z_mm": 0.0}, {"z_mm": 6.0}, {"z_mm": 12.0}],
+            "cones_summary": [{"center": [0, 0, 12], "z_range": [10, 12], "area_mm2": 20.0}],
+        },
+    }
+    report = drawing_vision.verify_metrics_against_spec_detailed(legacy_metrics, legacy_dims)
+    assert "features" in report and "diagnostics" in report
+    assert len(report["issues"]) == 1 and "孔数量不足" in report["issues"][0]
+    diag_by_id = {d["feature_id"]: d for d in report["diagnostics"]}
+    assert diag_by_id["bbox_main"]["status"] == "pass"
+    assert diag_by_id["hole_1"]["status"] == "fail" and diag_by_id["hole_1"]["delta"] == 1.0
+    assert diag_by_id["platform_1"]["status"] == "pass"
+    assert diag_by_id["feature_cone_1"]["status"] == "pass"
