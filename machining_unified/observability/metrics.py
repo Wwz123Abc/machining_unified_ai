@@ -155,6 +155,10 @@ def write_snapshot_to_disk() -> None:
         temporary_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary_path.replace(METRICS_SNAPSHOT_PATH)
     except OSError:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         logger.warning("指标快照写入失败，本次不落盘", exc_info=True)
 
 

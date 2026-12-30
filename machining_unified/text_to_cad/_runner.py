@@ -36,7 +36,7 @@ _ALLOWED_IMPORTS = frozenset(
     }
 )
 
-# 禁止调用的危险内置函数名
+# 禁止调用的危险内置函数名及文件 I/O 函数
 _FORBIDDEN_CALLS = frozenset(
     {
         "open",
@@ -53,10 +53,19 @@ _FORBIDDEN_CALLS = frozenset(
         "getattr",
         "setattr",
         "delattr",
+        "export_step",
+        "export_stl",
+        "export_brep",
+        "export_gltf",
+        "import_step",
+        "import_brep",
+        "import_stl",
+        "import_svg",
+        "import_dxf",
     }
 )
 
-# 禁止访问的双下划线反射属性
+# 禁止访问的双下划线反射属性及沙箱逃逸属性
 _FORBIDDEN_ATTRS = frozenset(
     {
         "__class__",
@@ -70,6 +79,19 @@ _FORBIDDEN_ATTRS = frozenset(
         "__import__",
         "__loader__",
         "__spec__",
+        "format",
+        "format_map",
+        "ctypes",
+        "ctypeslib",
+        "export_step",
+        "export_stl",
+        "export_brep",
+        "export_gltf",
+        "import_step",
+        "import_brep",
+        "import_stl",
+        "import_svg",
+        "import_dxf",
     }
 )
 

@@ -240,51 +240,54 @@ def read_assembly(step_path: Path) -> tuple[list[Leaf], int]:
         application = XCAFApp_Application.GetApplication_s()
         document = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
         application.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), document)
-        reader = STEPCAFControl_Reader()
-        with suppressed_native_stdout():
-            transferred = reader.ReadFile(str(read_path)) and reader.Transfer(document)
-        if not transferred:
-            raise ValueError(f"XCAF 无法读取装配：{step_path.name}")
+        try:
+            reader = STEPCAFControl_Reader()
+            with suppressed_native_stdout():
+                transferred = (reader.ReadFile(str(read_path)) == IFSelect_RetDone) and reader.Transfer(document)
+            if not transferred:
+                raise ValueError(f"XCAF 无法读取装配：{step_path.name}")
 
-        tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
-        roots = TDF_LabelSequence()
-        tool.GetFreeShapes(roots)
+            tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
+            roots = TDF_LabelSequence()
+            tool.GetFreeShapes(roots)
 
-        leaves: dict[str, Leaf] = {}
+            leaves: dict[str, Leaf] = {}
 
-        def walk(label: TDF_Label) -> None:
-            if XCAFDoc_ShapeTool.IsAssembly_s(label):
-                children = TDF_LabelSequence()
-                XCAFDoc_ShapeTool.GetComponents_s(label, children)
-                for index in range(1, children.Length() + 1):
-                    child = children.Value(index)
-                    referred = TDF_Label()
-                    walk(referred if XCAFDoc_ShapeTool.GetReferredShape_s(child, referred) else child)
-                return
-            referred = TDF_Label()
-            target = referred if XCAFDoc_ShapeTool.GetReferredShape_s(label, referred) else label
-            entry = label_entry(target)
-            existing = leaves.get(entry)
-            if existing is not None:
-                # 同一零件被装配多次引用；导出一份即可，实例数单独记录。
-                existing.instance_count += 1
-                return
-            shape = XCAFDoc_ShapeTool.GetShape_s(target)
-            if shape.IsNull():
-                logger.warning(
-                    "跳过空形状的叶子节点",
-                    extra={
-                        "assembly": step_path.name,
-                        "label_entry": entry,
-                        "product_name": label_name(target),
-                    },
-                )
-                return
-            leaves[entry] = Leaf(entry=entry, name=label_name(target), shape=shape)
+            def walk(label: TDF_Label) -> None:
+                if XCAFDoc_ShapeTool.IsAssembly_s(label):
+                    children = TDF_LabelSequence()
+                    XCAFDoc_ShapeTool.GetComponents_s(label, children)
+                    for index in range(1, children.Length() + 1):
+                        child = children.Value(index)
+                        referred = TDF_Label()
+                        walk(referred if XCAFDoc_ShapeTool.GetReferredShape_s(child, referred) else child)
+                    return
+                referred = TDF_Label()
+                target = referred if XCAFDoc_ShapeTool.GetReferredShape_s(label, referred) else label
+                entry = label_entry(target)
+                existing = leaves.get(entry)
+                if existing is not None:
+                    # 同一零件被装配多次引用；导出一份即可，实例数单独记录。
+                    existing.instance_count += 1
+                    return
+                shape = XCAFDoc_ShapeTool.GetShape_s(target)
+                if shape.IsNull():
+                    logger.warning(
+                        "跳过空形状的叶子节点",
+                        extra={
+                            "assembly": step_path.name,
+                            "label_entry": entry,
+                            "product_name": label_name(target),
+                        },
+                    )
+                    return
+                leaves[entry] = Leaf(entry=entry, name=label_name(target), shape=shape)
 
-        for index in range(1, roots.Length() + 1):
-            walk(roots.Value(index))
-        return list(leaves.values()), changed
+            for index in range(1, roots.Length() + 1):
+                walk(roots.Value(index))
+            return list(leaves.values()), changed
+        finally:
+            application.Close(document)
     finally:
         if handle is not None:
             handle.unlink(missing_ok=True)

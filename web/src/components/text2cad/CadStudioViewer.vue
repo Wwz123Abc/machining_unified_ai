@@ -180,15 +180,18 @@ function clearModel() {
   if (pickMarker) pickMarker.visible = false;
 }
 
+let glbLoadSeq = 0;
+
 function loadGlb(url: string | null | undefined) {
   initScene();
   clearModel();
+  const reqSeq = ++glbLoadSeq;
   if (!url || !modelGroup) return;
 
   gltfLoader.load(
     url,
     (gltf) => {
-      if (!modelGroup || props.glbUrl !== url) return;
+      if (!modelGroup || reqSeq !== glbLoadSeq || props.glbUrl !== url) return;
       const root = gltf.scene;
       // 自动居中并归一化到 [-0.8, 0.8] 视口，同时把 Y-up GLB 旋转到 Z-up 工程坐标系
       root.rotation.x = Math.PI / 2;
@@ -209,8 +212,9 @@ function loadGlb(url: string | null | undefined) {
       applyClipping();
     },
     undefined,
-    () => {
-      // ignore load errors if user switched tabs
+    (err) => {
+      if (reqSeq !== glbLoadSeq) return;
+      console.warn("[CadStudioViewer] GLB load failed:", err);
     },
   );
 }

@@ -409,25 +409,37 @@ export async function generateCadModelStream(
   let buffer = "";
   let finalSession: CadSessionState | null = null;
 
+  const processChunk = (part: string) => {
+    const line = part.trim();
+    if (!line.startsWith("data:")) return;
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr) return;
+    const ev = JSON.parse(jsonStr);
+    onEvent(ev);
+    if (ev.stage === "error") {
+      throw new Error(ev.error || "流式建模失败");
+    }
+    if (ev.stage === "done" && ev.session) {
+      finalSession = ev.session as CadSessionState;
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const part of buffer.split(/\r?\n\r?\n/)) {
+          processChunk(part);
+        }
+      }
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
+    const parts = buffer.split(/\r?\n\r?\n/);
     buffer = parts.pop() || "";
     for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith("data:")) continue;
-      const jsonStr = line.slice(5).trim();
-      if (!jsonStr) continue;
-      const ev = JSON.parse(jsonStr);
-      onEvent(ev);
-      if (ev.stage === "error") {
-        throw new Error(ev.error || "流式建模失败");
-      }
-      if (ev.stage === "done" && ev.session) {
-        finalSession = ev.session as CadSessionState;
-      }
+      processChunk(part);
     }
   }
   if (!finalSession) {

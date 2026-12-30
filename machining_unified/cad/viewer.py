@@ -121,31 +121,34 @@ def step_mesh_payload(source_file: str, max_triangles: int = MAX_TRIANGLES) -> d
                 return cached
 
     started = time.perf_counter()
-    reader = STEPControl_Reader()
-    if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
-        raise ValueError("无法读取 STEP 网格")
+    from machining_unified.cad.extraction import NATIVE_GEOMETRY_LOCK
 
-    shape = reader.OneShape()
-    size = source.stat().st_size if source.is_file() else 0
-    deflection = _LARGE_FILE_DEFLECTION if size > _LARGE_FILE_BYTES else _LINEAR_DEFLECTION
-    BRepMesh_IncrementalMesh(shape, deflection, False, 0.5, True)
-    triangles: list[list[float]] = []
-    explorer = TopExp_Explorer(shape, TopAbs_FACE)
-    while explorer.More():
-        # 三角网格节点可能位于面的局部坐标系；装配 STEP 的组件通常依赖此位置变换。
-        # 必须应用 TopLoc 变换后再汇总，否则模型会错位或被错误裁切。
-        location = TopLoc_Location()
-        triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), location)
-        if triangulation is not None:
-            transformation = location.Transformation()
-            for index in range(1, int(triangulation.NbTriangles()) + 1):
-                node_ids = triangulation.Triangle(index).Get()
-                triangle: list[float] = []
-                for node_id in node_ids:
-                    point = triangulation.Node(node_id).Transformed(transformation)
-                    triangle.extend((float(point.X()), float(point.Y()), float(point.Z())))
-                triangles.append(triangle)
-        explorer.Next()
+    with NATIVE_GEOMETRY_LOCK:
+        reader = STEPControl_Reader()
+        if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
+            raise ValueError("无法读取 STEP 网格")
+
+        shape = reader.OneShape()
+        size = source.stat().st_size if source.is_file() else 0
+        deflection = _LARGE_FILE_DEFLECTION if size > _LARGE_FILE_BYTES else _LINEAR_DEFLECTION
+        BRepMesh_IncrementalMesh(shape, deflection, False, 0.5, True)
+        triangles: list[list[float]] = []
+        explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        while explorer.More():
+            # 三角网格节点可能位于面的局部坐标系；装配 STEP 的组件通常依赖此位置变换。
+            # 必须应用 TopLoc 变换后再汇总，否则模型会错位或被错误裁切。
+            location = TopLoc_Location()
+            triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), location)
+            if triangulation is not None:
+                transformation = location.Transformation()
+                for index in range(1, int(triangulation.NbTriangles()) + 1):
+                    node_ids = triangulation.Triangle(index).Get()
+                    triangle: list[float] = []
+                    for node_id in node_ids:
+                        point = triangulation.Node(node_id).Transformed(transformation)
+                        triangle.extend((float(point.X()), float(point.Y()), float(point.Z())))
+                    triangles.append(triangle)
+            explorer.Next()
 
     if not triangles:
         raise ValueError("STEP 中没有可显示的三角网格")

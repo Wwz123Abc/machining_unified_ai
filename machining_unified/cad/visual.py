@@ -104,10 +104,51 @@ def _write_visual_mesh_cache(key: str, triangles: np.ndarray) -> None:
         descriptor, temporary = tempfile.mkstemp(suffix=".npz", dir=VISUAL_CACHE_DIR)
         os.close(descriptor)
         temporary_path = Path(temporary)
-        np.savez_compressed(temporary_path, triangles=triangles)
-        temporary_path.replace(VISUAL_CACHE_DIR / f"{key}.npz")
+        try:
+            np.savez_compressed(temporary_path, triangles=triangles)
+            temporary_path.replace(VISUAL_CACHE_DIR / f"{key}.npz")
+        except OSError:
+            temporary_path.unlink(missing_ok=True)
+            raise
     except OSError:
         logger.warning("图片检索网格缓存写入失败，本次不缓存", extra={"cache_key": key}, exc_info=True)
+
+
+def extract_step_triangles_uncached(source_file: str) -> np.ndarray:
+    """不写入进程 LRU 与磁盘 npz 缓存，直接提取带 TopLoc_Location 变换的 STEP 三角网格（供一次性上传查询复用）。"""
+    # 2026-09-14 实测：OCP 不是线程安全的，同一 worker 进程内并发调用会原生崩溃；共用 NATIVE_GEOMETRY_LOCK 串行化。
+    with NATIVE_GEOMETRY_LOCK:
+        reader = STEPControl_Reader()
+        if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
+            raise ValueError("STEP mesh read failed")
+        shape = reader.OneShape()
+        BRepMesh_IncrementalMesh(shape, 0.6)
+        triangles: list[np.ndarray] = []
+        explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        while explorer.More():
+            # 必须应用面的 TopLoc_Location 变换，否则装配体子零件会错位叠回原点
+            location = TopLoc_Location()
+            triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), location)
+            if triangulation is not None:
+                transformation = location.Transformation()
+                for index in range(1, int(triangulation.NbTriangles()) + 1):
+                    indices = triangulation.Triangle(index).Get()
+                    points = np.array(
+                        [
+                            [
+                                (pt := triangulation.Node(node).Transformed(transformation)).X(),
+                                pt.Y(),
+                                pt.Z(),
+                            ]
+                            for node in indices
+                        ],
+                        dtype=float,
+                    )
+                    triangles.append(points)
+            explorer.Next()
+    if not triangles:
+        raise ValueError("STEP contains no triangulated faces")
+    return np.stack(triangles)
 
 
 @lru_cache(maxsize=128)
@@ -115,9 +156,6 @@ def _mesh_triangles(source_file: str) -> np.ndarray:
     """读取一次 STEP 三角网格，供缩略图和多视角统一嵌入共同复用。
 
     三级缓存：进程内 lru_cache -> 落盘 npz -> 真正的 OCCT 网格化。
-    落盘这一级是必需的——lru_cache 重启即失效，而网格化是几十秒量级
-    （见 CLAUDE.md 记录的图片检索冷缓存延迟问题）。一旦网格进了缓存，
-    任意角度的预览图都只是内存里的旋转投影，不需要再按角度单独缓存。
     """
     source = Path(source_file)
     cache_key: str | None = None
@@ -134,31 +172,7 @@ def _mesh_triangles(source_file: str) -> np.ndarray:
             if cached is not None:
                 return cached
 
-    # 2026-09-14 实测：OCP 不是线程安全的，O5 服务的同步路由跑在 Starlette
-    # 线程池里，同一 worker 进程内并发的 OCP 调用会直接崩掉整个进程——不是
-    # 可以用 try/except 拦截的 Python 异常。详见 cad/extraction.py 里
-    # NATIVE_GEOMETRY_LOCK 的说明，两个模块共用同一把锁。
-    with NATIVE_GEOMETRY_LOCK:
-        reader = STEPControl_Reader()
-        if reader.ReadFile(source_file) != IFSelect_RetDone or reader.TransferRoots() == 0:
-            raise ValueError("STEP mesh read failed")
-        shape = reader.OneShape()
-        BRepMesh_IncrementalMesh(shape, 0.6)
-        triangles: list[np.ndarray] = []
-        explorer = TopExp_Explorer(shape, TopAbs_FACE)
-        while explorer.More():
-            # 对每个 B-Rep 面网格化，再使用一致的等轴视投影，
-            # 使查询图与目录缩略图处于同一个图像比较空间。
-            triangulation = BRep_Tool.Triangulation_s(TopoDS.Face_s(explorer.Current()), TopLoc_Location())
-            if triangulation is not None:
-                for index in range(1, int(triangulation.NbTriangles()) + 1):
-                    indices = triangulation.Triangle(index).Get()
-                    points = np.array([[triangulation.Node(node).X(), triangulation.Node(node).Y(), triangulation.Node(node).Z()] for node in indices], dtype=float)
-                    triangles.append(points)
-            explorer.Next()
-    if not triangles:
-        raise ValueError("STEP contains no triangulated faces")
-    result = np.stack(triangles)
+    result = extract_step_triangles_uncached(source_file)
     if cache_key:
         _write_visual_mesh_cache(cache_key, result)
     return result

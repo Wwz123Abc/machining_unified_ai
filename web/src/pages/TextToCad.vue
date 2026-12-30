@@ -414,6 +414,7 @@ async function onDeleteHistoryConcept(job: ConceptJobState) {
     });
     await deleteConceptJobById(job.job_id);
     if (conceptJob.value?.job_id === job.job_id) {
+      stopConceptPolling();
       conceptJob.value = null;
     }
     await refreshHistoryList();

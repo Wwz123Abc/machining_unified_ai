@@ -111,6 +111,8 @@ def _extract_with_ocp(step_path: Path) -> dict[str, Any]:
 
         box = Bnd_Box()
         BRepBndLib.Add_s(shape, box)
+        if box.IsVoid():
+            raise ValueError("STEP 文件几何体包围盒为空")
         xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
         bbox = {
             "x_min_mm": round(xmin, 4),
@@ -194,14 +196,17 @@ def _extract_xcaf_assembly_metadata(step_path: Path) -> dict[str, Any]:
             application = XCAFApp_Application.GetApplication_s()
             document = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
             application.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), document)
-            reader = STEPCAFControl_Reader()
-            if not reader.ReadFile(str(step_path)) or not reader.Transfer(document):
-                return {"available": False, "reason": "STEP XCAF transfer failed"}
-            tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
-            roots = TDF_LabelSequence()
-            tool.GetFreeShapes(roots)
-            assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
-            return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
+            try:
+                reader = STEPCAFControl_Reader()
+                if reader.ReadFile(str(step_path)) != IFSelect_RetDone or not reader.Transfer(document):
+                    return {"available": False, "reason": "STEP XCAF transfer failed"}
+                tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
+                roots = TDF_LabelSequence()
+                tool.GetFreeShapes(roots)
+                assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
+                return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
+            finally:
+                application.Close(document)
     except (ImportError, OSError, ValueError, RuntimeError, Standard_Failure) as error:
         # 产品树读取失败不影响 B-Rep 几何事实，记录原因即可继续。
         logger.debug("STEP 产品树读取失败", extra={"source_file": str(step_path), "reason": str(error)})

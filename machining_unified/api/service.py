@@ -30,6 +30,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -151,8 +152,18 @@ async def _enterprise_headers_middleware(request: Request, call_next: Any) -> Re
     return response
 
 
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_MAX_STEP_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
 def _job_path(job_id: str) -> Path:
-    return API_JOB_STORE_DIR / f"{job_id}.json"
+    if not _JOB_ID_RE.fullmatch(job_id or ""):
+        raise ValueError("非法的 job_id 格式")
+    base = API_JOB_STORE_DIR.resolve()
+    target = (base / f"{job_id}.json").resolve()
+    if target.parent != base:
+        raise ValueError("非法的 job_id 路径")
+    return target
 
 
 def _write_job(job_id: str, payload: dict[str, Any]) -> None:
@@ -445,17 +456,30 @@ def search_step(file: UploadFile = File(...), top_k: int = Query(default=3, ge=1
     query_path: Path | None = None
     query_mesh: dict[str, Any] | None = None
     try:
-        content = file.file.read()
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while True:
+            chunk = file.file.read(256 * 1024)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_STEP_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="STEP 文件过大（最大支持 50MB）")
+            chunks.append(chunk)
+        content = b"".join(chunks)
         adapter = _UploadedFileAdapter(file.filename or "query.step", content)
         query_path = save_step_upload(adapter)
         result = search_by_step(query_path, top_k=top_k)
         try:
-            # 查询文件用完即删（见下面 finally），三维预览必须在删除前现算；
-            # 失败只降级为没有预览，不能拖累已经算出的检索结果——同一原则见
-            # generate_rag_explanation 的独立 try/except（本文件其它检索分支）。
-            query_mesh = _prepare_mesh_payload(_mesh_triangles(str(query_path.resolve())), _MESH_MAX_TRIANGLES)
+            # 查询文件用完即删，使用非缓存路径现算三角网格，避免污染 _mesh_triangles LRU 与 VISUAL_CACHE_DIR
+            from machining_unified.cad.visual import extract_step_triangles_uncached
+
+            query_mesh = _prepare_mesh_payload(extract_step_triangles_uncached(str(query_path.resolve())), _MESH_MAX_TRIANGLES)
         except Exception:  # noqa: BLE001 - 网格解析失败模式同 get_mesh，不可枚举
             logger.exception("查询文件三维预览生成失败，不影响检索结果", extra={"file_name": file.filename})
+    except HTTPException:
+        record_query("STEP 模型", time.perf_counter() - started, success=False)
+        raise
     except ValueError as error:
         record_query("STEP 模型", time.perf_counter() - started, success=False)
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -492,6 +516,8 @@ def _run_image_job(job_id: str, image: Image.Image, top_k: int) -> None:
 
 @app.post("/search/image", status_code=202)
 def search_image(file: UploadFile = File(...), top_k: int = 3) -> dict[str, str]:
+    if not (1 <= top_k <= 50):
+        raise HTTPException(status_code=400, detail="top_k 必须在 1 到 50 之间")
     try:
         image = Image.open(file.file).convert("RGB")
     except Exception as error:  # noqa: BLE001 - 上传内容不可信，任何解码失败都要转成 400 而不是 500
@@ -505,7 +531,10 @@ def search_image(file: UploadFile = File(...), top_k: int = 3) -> dict[str, str]
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str) -> dict[str, Any]:
-    job = _read_job(job_id)
+    try:
+        job = _read_job(job_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     if job is None:
         raise HTTPException(status_code=404, detail="job_id 不存在")
     return {"job_id": job_id, **job}
@@ -749,7 +778,7 @@ def get_mesh(part_id: str) -> JSONResponse:
 
 
 # ---- 前端静态托管（W1，见 WEB_FRONTEND_MIGRATION.md）----
-_API_PREFIXES = ("/api", "/search", "/parts", "/jobs", "/healthz", "/metrics", "/bom", "/catalog", "/kg", "/trend", "/mesh")
+_API_PREFIXES = ("/api", "/search", "/parts", "/jobs", "/healthz", "/metrics", "/bom", "/catalog", "/kg", "/trend", "/mesh", "/feedback")
 # "/catalog" 同时是零件库页面的前端路由（router/index.ts）和 W3 计划新增的
 # API 前缀（GET /catalog/rows 等），裸路径 "/catalog" 必须走 SPA 而不是 404——
 # 只有 "/catalog/xxx" 这种带子路径的才是 API。用一个显式白名单处理这个交叉，

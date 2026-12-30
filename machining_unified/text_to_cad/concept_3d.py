@@ -138,10 +138,18 @@ def _write_job_atomic(job_id: str, payload: dict[str, Any]) -> None:
         raise
 
 
-def _update_job(job_id: str, **updates: Any) -> dict[str, Any]:
-    job = get_concept_job(job_id)
+def _update_job(job_id: str, **updates: Any) -> dict[str, Any] | None:
+    """更新任务状态；若任务目录已被用户删除则静默中止，防止复活僵尸任务。"""
+    if not _job_meta_path(job_id).is_file():
+        return None
+    try:
+        job = get_concept_job(job_id)
+    except FileNotFoundError:
+        return None
     job.update(updates)
     job["updated_at"] = time.time()
+    if not _job_dir(job_id).is_dir():
+        return None
     _write_job_atomic(job_id, job)
     return job
 

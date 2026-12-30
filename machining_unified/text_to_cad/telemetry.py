@@ -37,8 +37,13 @@ class SlidingWindowRateLimiter:
         """返回 (是否放行, 若被限流需等待的秒数)。"""
         now = time.monotonic()
         with self._lock:
-            q = self._hits.setdefault(key, deque())
             cutoff = now - self._window
+            # 定期淘汰已过期空键，防止长期运行或伪造 IP 头导致内存持续增长
+            if len(self._hits) > 256:
+                stale = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+                for k in stale:
+                    self._hits.pop(k, None)
+            q = self._hits.setdefault(key, deque())
             while q and q[0] < cutoff:
                 q.popleft()
             if len(q) >= self._max:
@@ -115,7 +120,12 @@ def summarize_metrics(window_days: int = 30) -> dict[str, Any]:
             for raw in TEXT_TO_CAD_AUDIT_PATH.read_text(encoding="utf-8").splitlines():
                 if not raw.strip():
                     continue
-                ev = json.loads(raw)
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
                 if float(ev.get("ts") or 0.0) < cutoff:
                     continue
                 etype = ev.get("event")

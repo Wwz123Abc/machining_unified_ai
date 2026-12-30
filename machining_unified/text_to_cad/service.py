@@ -1526,13 +1526,13 @@ def archive_to_samples(session_id: str, part_name: str | None = None) -> dict[st
 
 
 def get_storage_stats() -> dict[str, Any]:
-    """统计 Text-to-CAD 运行目录的会话数与磁盘占用（MB）。"""
+    """统计 Text-to-CAD 运行目录（含精密 CAD 会话与概念 3D 任务）的会话数与磁盘占用（MB）。"""
     if not TEXT_TO_CAD_DIR.is_dir():
         return {"session_count": 0, "disk_usage_mb": 0.0}
     session_count = 0
     total_bytes = 0
     for child in TEXT_TO_CAD_DIR.iterdir():
-        if child.is_dir() and (child / "session.json").is_file():
+        if child.is_dir() and ((child / "session.json").is_file() or (child / "concept_job.json").is_file()):
             session_count += 1
             for f in child.rglob("*"):
                 if f.is_file():
@@ -1544,14 +1544,18 @@ def get_storage_stats() -> dict[str, Any]:
 
 
 def cleanup_expired_sessions(max_age_days: int = 30, max_sessions: int = 200) -> dict[str, int]:
-    """清理过期或超出上限的会话目录，防止服务器磁盘无限增长（Enterprise TTL Governance）。"""
+    """清理过期或超出上限的会话与概念 3D 目录，防止服务器磁盘无限增长（Enterprise TTL Governance）。"""
     if not TEXT_TO_CAD_DIR.is_dir():
         return {"removed": 0, "remaining": 0}
     cutoff = time.time() - max_age_days * 86400
     entries: list[tuple[float, Path]] = []
     for child in TEXT_TO_CAD_DIR.iterdir():
+        if not child.is_dir():
+            continue
         meta = child / "session.json"
-        if child.is_dir() and meta.is_file():
+        if not meta.is_file():
+            meta = child / "concept_job.json"
+        if meta.is_file():
             try:
                 mtime = meta.stat().st_mtime
                 entries.append((mtime, child))

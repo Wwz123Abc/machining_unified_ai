@@ -117,6 +117,20 @@ class _WarmWorker:
         out_q: queue.Queue[str | None] = queue.Queue()
         t = threading.Thread(target=self._reader_thread, args=(proc.stdout, out_q), daemon=True)
         t.start()
+        # 必须启动 stderr 持续排空线程，避免 Windows 管道缓冲写满导致常驻子进程永久死锁
+        from collections import deque as _deque
+
+        err_buf: _deque[str] = _deque(maxlen=60)
+
+        def _drain_stderr(stream: Any, buf: _deque[str]) -> None:
+            try:
+                for line in stream:
+                    buf.append(line.rstrip())
+            except Exception:
+                pass
+
+        if proc.stderr is not None:
+            threading.Thread(target=_drain_stderr, args=(proc.stderr, err_buf), daemon=True).start()
 
         try:
             ready_line = out_q.get(timeout=_WORKER_STARTUP_TIMEOUT)
@@ -125,12 +139,13 @@ class _WarmWorker:
             raise RuntimeError("建模预热子进程启动超时") from exc
 
         if not ready_line:
-            stderr_txt = (proc.stderr.read() if proc.stderr else "")[-1200:]
+            stderr_txt = "\n".join(err_buf)[-1200:]
             proc.kill()
             raise RuntimeError(f"建模预热子进程启动失败：{stderr_txt}")
 
         self._proc = proc
         self._stdout_queue = out_q
+        self._stderr_buf = err_buf
         self._jobs_handled = 0
         self._last_used = time.monotonic()
 
@@ -163,12 +178,8 @@ class _WarmWorker:
                     return False, f"建模执行超时（超过 {timeout_seconds} 秒），已自动重置沙箱进程"
 
                 if reply_line is None:
-                    stderr_txt = ""
-                    if self._proc and self._proc.stderr:
-                        try:
-                            stderr_txt = self._proc.stderr.read()[-1200:]
-                        except Exception:
-                            pass
+                    err_buf = getattr(self, "_stderr_buf", None)
+                    stderr_txt = ("\n".join(err_buf)[-1200:]) if err_buf else ""
                     self._kill_locked()
                     return False, f"建模子进程意外退出：{stderr_txt or '无错误输出'}"
 
