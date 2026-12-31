@@ -92,10 +92,14 @@ def _write_mesh_cache(key: str, triangles: list[list[float]]) -> None:
         descriptor, temporary = tempfile.mkstemp(suffix=".npz", dir=MESH_CACHE_DIR)
         os.close(descriptor)
         temporary_path = Path(temporary)
-        np.savez_compressed(temporary_path, triangles=np.asarray(triangles, dtype=np.float32))
-        # np.savez_compressed 会在没有扩展名时补 .npz；mkstemp 已给了扩展名，故路径不变。
-        temporary_path.replace(MESH_CACHE_DIR / f"{key}.npz")
-    except OSError:
+        try:
+            np.savez_compressed(temporary_path, triangles=np.asarray(triangles, dtype=np.float32))
+            # np.savez_compressed 会在没有扩展名时补 .npz；mkstemp 已给了扩展名，故路径不变。
+            temporary_path.replace(MESH_CACHE_DIR / f"{key}.npz")
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+    except Exception:
         # 缓存写不进去不影响功能，只是每次都要重算。
         logger.warning("网格缓存写入失败，本次不缓存", extra={"cache_key": key}, exc_info=True)
 

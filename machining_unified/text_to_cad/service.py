@@ -362,11 +362,15 @@ def list_sessions(limit: int = 30) -> list[dict[str, Any]]:
 
 
 def delete_session(session_id: str) -> bool:
-    """删除指定建模会话及其产物目录。"""
-    sdir = _session_dir(session_id)
-    if not sdir.is_dir():
-        raise FileNotFoundError(f"未找到建模会话：{session_id}")
-    shutil.rmtree(sdir, ignore_errors=True)
+    """删除指定建模会话及其产物目录（带会话锁并清理锁表键，避免并发读写竞态）。"""
+    lock = _get_session_lock(session_id)
+    with lock:
+        sdir = _session_dir(session_id)
+        if not sdir.is_dir():
+            raise FileNotFoundError(f"未找到建模会话：{session_id}")
+        shutil.rmtree(sdir, ignore_errors=True)
+    with _SESSION_LOCKS_GUARD:
+        _SESSION_LOCKS.pop(session_id, None)
     return True
 
 
@@ -1762,10 +1766,13 @@ def search_similar_in_catalog(session_id: str, top_k: int = 8) -> dict[str, Any]
 
     result = search_by_step(step_path, top_k=top_k)
     hits: list[dict[str, Any]] = []
-    for idx, hit in enumerate(result.geometry, start=1):
+    # search_by_step 会把 L0+L1 完全一致件放入 result.identical 并从 result.geometry 排除；
+    # 查重展示时必须优先合并 identical（标记完全一致），避免已有同款标准件被静默丢弃。
+    combined = list(getattr(result, "identical", None) or []) + list(getattr(result, "geometry", None) or [])
+    for idx, hit in enumerate(combined[:top_k], start=1):
         hits.append(
             {
-                "rank": int(getattr(hit, "rank", idx)),
+                "rank": idx,
                 "part_id": str(getattr(hit, "part_id", "")),
                 "source_file": str(getattr(hit, "source_file", "")),
                 "file_name": str(getattr(hit, "file_name", "")),

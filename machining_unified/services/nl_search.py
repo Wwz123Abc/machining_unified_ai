@@ -228,9 +228,13 @@ def search_by_structured_query(structured: StructuredQuery, top_k: int) -> TextS
     if pinned_ids:
         pinned = [item for item in ranked if str(item["record"]["part_id"]) in pinned_ids]
         remaining = [item for item in ranked if str(item["record"]["part_id"]) not in pinned_ids]
-        ranked = pinned + remaining
-
-    hybrid_hits = _cliff_truncate(_hybrid_hits(ranked[:top_k]))
+        # 仅对 remaining 执行断崖截断，避免置顶的确定性精确命中破坏降序前提或被误截断
+        pinned_hits = _hybrid_hits(pinned[:top_k])
+        slots_left = max(0, top_k - len(pinned_hits))
+        remaining_hits = _cliff_truncate(_hybrid_hits(remaining[:slots_left])) if slots_left else ()
+        hybrid_hits = pinned_hits + remaining_hits
+    else:
+        hybrid_hits = _cliff_truncate(_hybrid_hits(ranked[:top_k]))
     families = (FAMILY_LABELS[structured.category],) if structured.category else ()
     return TextSearchResult(semantic=(), hybrid=hybrid_hits, families=families)
 

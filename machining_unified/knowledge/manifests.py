@@ -38,19 +38,30 @@ def find_part_manifest(part_id: str) -> dict | None:
     return next((item for item in load_part_manifest() if item["part_id"] == part_id), None)
 
 
-@lru_cache(maxsize=1)
-def load_part_family_overrides() -> dict[str, dict[str, Any]]:
-    """人工复核覆盖的零件族标签（工业化计划 L2），按 part_id 索引。
+import threading
 
-    独立于 ``cad_models.json`` 落盘，不污染目录的几何提取结果——这份覆盖表
-    只表达"人工确认几何分类错了，应该是哪一族"，不改变任何几何特征本身。
-    没有覆盖表是正常状态（还没有人工复核过任何记录），返回空字典。
-    """
+_OVERRIDE_LOCK = threading.Lock()
 
-    if not PART_CLASSIFICATION_OVERRIDES_PATH.exists():
+
+@lru_cache(maxsize=2)
+def _load_part_family_overrides_cached(mtime_ns: int) -> dict[str, dict[str, Any]]:
+    if mtime_ns <= 0 or not PART_CLASSIFICATION_OVERRIDES_PATH.exists():
         return {}
     payload = json.loads(PART_CLASSIFICATION_OVERRIDES_PATH.read_text(encoding="utf-8"))
     return {str(item["part_id"]): item for item in payload}
+
+
+def load_part_family_overrides() -> dict[str, dict[str, Any]]:
+    """人工复核覆盖的零件族标签（工业化计划 L2），按 part_id 索引并按文件 mtime_ns 自动失效。"""
+    try:
+        mtime_ns = PART_CLASSIFICATION_OVERRIDES_PATH.stat().st_mtime_ns
+    except OSError:
+        return {}
+    return _load_part_family_overrides_cached(mtime_ns)
+
+
+# 保持向后兼容（测试与调用方可能显式调用 load_part_family_overrides.cache_clear()）
+load_part_family_overrides.cache_clear = _load_part_family_overrides_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def resolve_part_family_override(part_id: str) -> str | None:
@@ -62,38 +73,37 @@ def resolve_part_family_override(part_id: str) -> str | None:
 
 
 def set_part_family_override(part_id: str, part_family: str, updated_by: str) -> None:
-    """写入/更新一条人工复核覆盖记录，原子落盘。
+    """写入/更新一条人工复核覆盖记录，带锁原子落盘。"""
 
-    只允许写入 ``KNOWN_PART_FAMILIES`` 里的族代码——面板上的下拉框本来就只
-    提供这几个选项，这里的校验防的是脚本化调用绕过面板直接传入垃圾值。
-    """
-
+    clean_part_id = str(part_id or "").strip()
+    if not clean_part_id:
+        raise ValueError("part_id 不能为空")
     if part_family not in KNOWN_PART_FAMILIES:
         raise ValueError(f"未知的零件族代码：{part_family!r}，只能是 {KNOWN_PART_FAMILIES} 之一")
 
-    overrides = dict(load_part_family_overrides())
-    overrides[str(part_id)] = {
-        "part_id": str(part_id),
-        "part_family": part_family,
-        "updated_by": updated_by,
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
+    with _OVERRIDE_LOCK:
+        _load_part_family_overrides_cached.cache_clear()
+        overrides = dict(load_part_family_overrides())
+        overrides[clean_part_id] = {
+            "part_id": clean_part_id,
+            "part_family": part_family,
+            "updated_by": updated_by,
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
 
-    PART_CLASSIFICATION_OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(suffix=".json", dir=PART_CLASSIFICATION_OVERRIDES_PATH.parent)
-    os.close(descriptor)
-    temporary_path = Path(temporary)
-    try:
-        temporary_path.write_text(
-            json.dumps(list(overrides.values()), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary_path.replace(PART_CLASSIFICATION_OVERRIDES_PATH)
-    except OSError:
-        temporary_path.unlink(missing_ok=True)
-        raise
-    # 写入后立刻让内存缓存失效，同一进程内下一次读取能看到刚写的覆盖——
-    # Streamlit 面板改完分类马上就要在同一次会话里看到生效，不能等进程重启。
-    load_part_family_overrides.cache_clear()
+        PART_CLASSIFICATION_OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(suffix=".json", dir=PART_CLASSIFICATION_OVERRIDES_PATH.parent)
+        os.close(descriptor)
+        temporary_path = Path(temporary)
+        try:
+            temporary_path.write_text(
+                json.dumps(list(overrides.values()), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            temporary_path.replace(PART_CLASSIFICATION_OVERRIDES_PATH)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+        _load_part_family_overrides_cached.cache_clear()
 
 
 @lru_cache(maxsize=1)

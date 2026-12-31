@@ -382,6 +382,8 @@ def download_delivery_package(session_id: str) -> Response:
 def revert_version(session_id: str, version: int) -> dict[str, Any]:
     try:
         return t2c_service.revert_session_version(session_id=session_id, version=version)
+    except SandboxBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -395,6 +397,8 @@ def preview_drawing_svg(session_id: str) -> Response:
     """内联返回四视图工程图 SVG，供页面弹窗预览。"""
     try:
         path, _, media_type = t2c_service.get_export_file(session_id, "svg")
+    except SandboxBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -410,6 +414,8 @@ def preview_inspection_png(session_id: str) -> Response:
     """返回供 VLM 视觉审图使用的无头四视图 PNG（正/左/俯/等轴测 + 外包尺寸）。"""
     try:
         path = t2c_service.get_inspection_png_path(session_id)
+    except SandboxBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -425,6 +431,8 @@ def trigger_visual_audit(session_id: str) -> dict[str, Any]:
     """手动触发当前会话的四视图无头渲染 + VLM 多模态视觉审图验收。"""
     try:
         return t2c_service.run_visual_audit_for_session(session_id)
+    except SandboxBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -438,6 +446,8 @@ def trigger_visual_audit(session_id: str) -> dict[str, Any]:
 def download_artifact(session_id: str, fmt: str) -> FileResponse:
     try:
         path, download_name, media_type = t2c_service.get_export_file(session_id, fmt)
+    except SandboxBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

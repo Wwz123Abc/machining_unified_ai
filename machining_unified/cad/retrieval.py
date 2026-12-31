@@ -263,7 +263,14 @@ def retrieve_verified_identical_cad(query: dict[str, Any], top_k: int = 20) -> l
 
     from machining_unified.cad.verify_identity import verify_identity
 
-    return [item for item in retrieve_identical_cad(query, top_k=top_k) if verify_identity(query, item).verified]
+    verified: list[dict[str, Any]] = []
+    for item in retrieve_identical_cad(query, top_k=top_k):
+        try:
+            if verify_identity(query, item).verified:
+                verified.append(item)
+        except Exception:  # noqa: BLE001 - 单条候选文件损坏/缺失不应拖垮整次检索
+            continue
+    return verified
 
 
 def retrieve_similar_cad(query: dict[str, Any], top_k: int = 5) -> list[dict[str, Any]]:

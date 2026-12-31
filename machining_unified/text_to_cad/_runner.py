@@ -83,6 +83,23 @@ _FORBIDDEN_ATTRS = frozenset(
         "format_map",
         "ctypes",
         "ctypeslib",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "f_builtins",
+        "f_globals",
+        "f_back",
+        "f_locals",
+        "fromfile",
+        "tofile",
+        "save",
+        "savez",
+        "savez_compressed",
+        "savetxt",
+        "load",
+        "loadtxt",
+        "genfromtxt",
+        "memmap",
         "export_step",
         "export_stl",
         "export_brep",
@@ -115,12 +132,20 @@ def validate_code_ast(code: str) -> str | None:
                 root = alias.name.split(".")[0]
                 if root not in _ALLOWED_IMPORTS:
                     return f"安全策略禁止导入模块：{alias.name!r}（仅允许 build123d / math / numpy 等纯建模模块）"
+                if any(part in _FORBIDDEN_ATTRS for part in alias.name.split(".")):
+                    return f"安全策略禁止导入受限子模块：{alias.name!r}"
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 return "安全策略禁止相对导入"
-            root = (node.module or "").split(".")[0]
+            mod = node.module or ""
+            root = mod.split(".")[0]
             if root not in _ALLOWED_IMPORTS:
                 return f"安全策略禁止导入模块：{node.module!r}（仅允许 build123d / math / numpy 等纯建模模块）"
+            if any(part in _FORBIDDEN_ATTRS for part in mod.split(".")):
+                return f"安全策略禁止导入受限子模块：{node.module!r}"
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_CALLS or alias.name in _FORBIDDEN_ATTRS:
+                    return f"安全策略禁止导入受限符号：{alias.name!r}"
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in _FORBIDDEN_CALLS:
                 return f"安全策略禁止调用内置函数：{node.func.id!r}"

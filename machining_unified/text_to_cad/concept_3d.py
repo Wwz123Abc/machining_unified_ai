@@ -197,12 +197,15 @@ def _run_tripo3d(cfg: ConceptProviderConfig, job_id: str, prompt: str, style: st
         data = poll.json().get("data") or {}
         st = str(data.get("status") or "").lower()
         prog = int(data.get("progress") or 10)
-        _update_job(job_id, status="running", progress=min(95, max(10, prog)), external_task_id=task_id)
+        if _update_job(job_id, status="running", progress=min(95, max(10, prog)), external_task_id=task_id) is None:
+            raise _JobDeletedError()
         if st == "success":
             out = data.get("output") or {}
             glb_url = out.get("model_url") or out.get("pbr_model") or out.get("model") or out.get("base_model")
             if not glb_url:
                 raise RuntimeError(f"Tripo3D 任务完成但未返回 GLB 链接：{out}")
+            if not _job_dir(job_id).is_dir():
+                raise _JobDeletedError()
             glb_path = _job_dir(job_id) / "model.glb"
             _download_binary(glb_url, glb_path)
             return glb_path
@@ -233,11 +236,14 @@ def _run_meshy(cfg: ConceptProviderConfig, job_id: str, prompt: str, style: str)
         data = poll.json()
         st = str(data.get("status") or "").upper()
         prog = int(data.get("progress") or 10)
-        _update_job(job_id, status="running", progress=min(95, max(10, prog)), external_task_id=task_id)
+        if _update_job(job_id, status="running", progress=min(95, max(10, prog)), external_task_id=task_id) is None:
+            raise _JobDeletedError()
         if st == "SUCCEEDED":
             glb_url = (data.get("model_urls") or {}).get("glb")
             if not glb_url:
                 raise RuntimeError("Meshy 任务完成但未返回 GLB 下载链接")
+            if not _job_dir(job_id).is_dir():
+                raise _JobDeletedError()
             glb_path = _job_dir(job_id) / "model.glb"
             _download_binary(glb_url, glb_path)
             return glb_path
@@ -273,10 +279,15 @@ def _run_hunyuan3d(cfg: ConceptProviderConfig, job_id: str, prompt: str, style: 
     raise RuntimeError(f"混元 3D 端点未返回 GLB 文件或下载链接：{str(data)[:200]}")
 
 
+class _JobDeletedError(Exception):
+    """任务运行期间已被用户删除，后台线程应静默退出且不得重建目录。"""
+
+
 def _worker_execute(job_id: str, cfg: ConceptProviderConfig, prompt: str, style: str) -> None:
     started = time.perf_counter()
     try:
-        _update_job(job_id, status="running", progress=10)
+        if _update_job(job_id, status="running", progress=10) is None:
+            return
         if cfg.id == "tripo3d":
             glb_path = _run_tripo3d(cfg, job_id, prompt, style)
         elif cfg.id == "meshy":
@@ -286,6 +297,8 @@ def _worker_execute(job_id: str, cfg: ConceptProviderConfig, prompt: str, style:
         else:
             raise ValueError(f"不支持的引擎：{cfg.id}")
 
+        if not _job_meta_path(job_id).is_file():
+            return
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         size_bytes = glb_path.stat().st_size if glb_path.is_file() else 0
         _update_job(
@@ -298,6 +311,9 @@ def _worker_execute(job_id: str, cfg: ConceptProviderConfig, prompt: str, style:
             error=None,
         )
         record_audit_event("concept_3d", session_id=job_id, model_id=cfg.id, ok=True, llm_ms=elapsed_ms)
+    except _JobDeletedError:
+        logger.info("外观概念 3D 任务已删除，后台线程退出", extra={"job_id": job_id, "provider": cfg.id})
+        return
     except Exception as exc:  # noqa: BLE001 - 外部 3D 服务边界
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.exception("外观概念 3D 生成失败", extra={"job_id": job_id, "provider": cfg.id})

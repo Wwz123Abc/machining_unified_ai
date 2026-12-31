@@ -223,16 +223,24 @@ def _read_knowledge_graph_cache(catalog_mtime_ns: int) -> dict[str, Any] | None:
 
 
 def _write_knowledge_graph_cache(graph: dict[str, Any], catalog_mtime_ns: int) -> None:
-    """原子落盘：临时文件 + replace，与 ``scripts/build_vector_index.py`` 等脚本同一套写入模式。"""
+    """原子落盘：使用唯一临时文件 + replace，防止多进程冷启动写冲突及异常残留。"""
+    import os
+    import tempfile
+
+    temporary: Path | None = None
     try:
         KNOWLEDGE_GRAPH_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temporary = KNOWLEDGE_GRAPH_CACHE_PATH.with_suffix(".tmp")
+        descriptor, temp_name = tempfile.mkstemp(suffix=".tmp", dir=KNOWLEDGE_GRAPH_CACHE_PATH.parent)
+        os.close(descriptor)
+        temporary = Path(temp_name)
         temporary.write_text(
             json.dumps({"catalog_mtime_ns": catalog_mtime_ns, "graph": graph}, ensure_ascii=False),
             encoding="utf-8",
         )
         temporary.replace(KNOWLEDGE_GRAPH_CACHE_PATH)
-    except OSError:
+    except Exception:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         # 缓存写不进去不影响功能，只是这次进程内命中之后、下次冷启动还要重新付出构图代价。
         logger.warning("知识图谱磁盘缓存写入失败，本次不缓存", exc_info=True)
 
@@ -412,7 +420,10 @@ def _minmax_normalize(scores: dict[str, float]) -> dict[str, float]:
 # 全量候选分词、重算 IDF 上，而不是真正的排名计算。同一个候选集合（最常见
 # 的是全量目录）在同一个目录版本下，索引内容与查询无关，值得跨查询复用；
 # 目录一旦重建（mtime 变化）旧索引自动失效，不会读到过期语料。
+import threading as _threading
+
 _BM25_INDEX_CACHE_MAXSIZE = 8
+_BM25_INDEX_LOCK = _threading.Lock()
 _bm25_index_cache: dict[tuple[int, tuple[str, ...]], Any] = {}
 
 
@@ -421,14 +432,16 @@ def _bm25_index_for(records: list[dict[str, Any]]) -> Any:
 
     catalog_mtime_ns = CAD_CATALOG_PATH.stat().st_mtime_ns if CAD_CATALOG_PATH.is_file() else 0
     key = (catalog_mtime_ns, tuple(str(record["part_id"]) for record in records))
-    cached = _bm25_index_cache.get(key)
-    if cached is not None:
-        return cached
+    with _BM25_INDEX_LOCK:
+        cached = _bm25_index_cache.get(key)
+        if cached is not None:
+            return cached
     corpus = [tokenize(enriched_text(record)) for record in records]
     index = BM25Plus(corpus)
-    if len(_bm25_index_cache) >= _BM25_INDEX_CACHE_MAXSIZE:
-        _bm25_index_cache.pop(next(iter(_bm25_index_cache)))
-    _bm25_index_cache[key] = index
+    with _BM25_INDEX_LOCK:
+        if len(_bm25_index_cache) >= _BM25_INDEX_CACHE_MAXSIZE:
+            _bm25_index_cache.pop(next(iter(_bm25_index_cache)))
+        _bm25_index_cache[key] = index
     return index
 
 

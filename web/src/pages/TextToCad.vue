@@ -773,6 +773,8 @@ async function onGenerate() {
   }
 }
 
+let rebuildReqSeq = 0;
+
 function onParamChange() {
   if (!session.value || generating.value) return;
   if (rebuildDebounceTimer !== null) {
@@ -780,22 +782,29 @@ function onParamChange() {
   }
   rebuildDebounceTimer = window.setTimeout(async () => {
     if (!session.value) return;
+    const reqSessionId = session.value.session_id;
+    const reqSeq = ++rebuildReqSeq;
     if (rebuildAbortCtrl) rebuildAbortCtrl.abort();
-    rebuildAbortCtrl = new AbortController();
+    const ctrl = new AbortController();
+    rebuildAbortCtrl = ctrl;
     rebuilding.value = true;
     try {
       // 预览/精算分离：滑块拖动期间走 preview_only 快速重算，点击下载/查重时再按需导出 STEP/STL
       const res = await rebuildCadSession(
-        session.value.session_id,
+        reqSessionId,
         { params: { ...paramValues.value }, preview_only: true },
-        rebuildAbortCtrl.signal,
+        ctrl.signal,
       );
+      if (reqSeq !== rebuildReqSeq || session.value?.session_id !== reqSessionId) return;
       syncFromSession(res);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
+      if (reqSeq !== rebuildReqSeq) return;
       ElMessage.error(err instanceof Error ? err.message : String(err));
     } finally {
-      rebuilding.value = false;
+      if (reqSeq === rebuildReqSeq) {
+        rebuilding.value = false;
+      }
     }
   }, 160);
 }
@@ -1044,6 +1053,14 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopConceptPolling();
+  if (rebuildDebounceTimer !== null) {
+    window.clearTimeout(rebuildDebounceTimer);
+    rebuildDebounceTimer = null;
+  }
+  if (rebuildAbortCtrl) {
+    rebuildAbortCtrl.abort();
+    rebuildAbortCtrl = null;
+  }
   document.removeEventListener("fullscreenchange", onFullscreenChange);
   window.removeEventListener("keydown", onGlobalKeydown);
   document.removeEventListener("click", closeTemplatePopover);

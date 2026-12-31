@@ -641,11 +641,13 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  glbLoadSeq += 1;
   if (frameId !== null) cancelAnimationFrame(frameId);
   resizeObserver?.disconnect();
   clearModel();
   controls?.dispose();
   renderer?.dispose();
+  modelGroup = null;
   scene = null;
 });
 </script>

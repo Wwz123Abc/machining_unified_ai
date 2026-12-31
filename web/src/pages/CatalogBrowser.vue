@@ -3,7 +3,7 @@
 // 见 api/service.py 的 /catalog/rows 端点注释——规模不到 ANN 索引门槛，
 // 不值得为分页/筛选单独设计服务端查询协议）+ 缩略图 + 分类人工复核回写。
 // 对照 machining_unified/ui/status_components.py 的 render_catalog_page 逐条实现。
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import {
   getCatalogOverview,
@@ -47,6 +47,13 @@ const onlyVendor = ref(false);
 const currentPage = ref(1);
 const pageSize = 20;
 
+watch(
+  [categoryFilter, keywordFilter, onlyDesign, assemblyFilter, onlyVendor, vendorCategoryFilter],
+  () => {
+    currentPage.value = 1;
+  },
+);
+
 const assemblyOptions = computed(() =>
   Array.from(new Set(rows.value.map((r) => r.origin_assembly).filter((v): v is string => !!v))).sort(),
 );
@@ -77,7 +84,10 @@ const similarLoading = ref(false);
 const overrideFamily = ref("");
 const overrideSaving = ref(false);
 
+let similarReqSeq = 0;
+
 function onRowClick(row: CatalogRow) {
+  similarReqSeq += 1;
   selectedRow.value = row;
   similarResults.value = null;
   overrideFamily.value = row.family;
@@ -85,14 +95,21 @@ function onRowClick(row: CatalogRow) {
 
 async function onSearchSimilar() {
   if (!selectedRow.value) return;
+  const targetPartId = selectedRow.value.part_id;
+  const reqSeq = ++similarReqSeq;
   similarLoading.value = true;
   try {
-    similarResults.value = await searchSimilarFromCatalog(selectedRow.value.part_id, 5);
+    const res = await searchSimilarFromCatalog(targetPartId, 5);
+    if (reqSeq !== similarReqSeq || selectedRow.value?.part_id !== targetPartId) return;
+    similarResults.value = res;
   } catch (error) {
+    if (reqSeq !== similarReqSeq) return;
     const message = error instanceof ApiError ? error.message : String(error);
     ElMessage.error(`检索失败：${message}`);
   } finally {
-    similarLoading.value = false;
+    if (reqSeq === similarReqSeq) {
+      similarLoading.value = false;
+    }
   }
 }
 

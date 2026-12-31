@@ -518,8 +518,19 @@ def _run_image_job(job_id: str, image: Image.Image, top_k: int) -> None:
 def search_image(file: UploadFile = File(...), top_k: int = 3) -> dict[str, str]:
     if not (1 <= top_k <= 50):
         raise HTTPException(status_code=400, detail="top_k 必须在 1 到 50 之间")
+    max_img_bytes = 20 * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(256 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_img_bytes:
+            raise HTTPException(status_code=413, detail="图片文件过大（最大支持 20MB）")
+        chunks.append(chunk)
     try:
-        image = Image.open(file.file).convert("RGB")
+        image = Image.open(io.BytesIO(b"".join(chunks))).convert("RGB")
     except Exception as error:  # noqa: BLE001 - 上传内容不可信，任何解码失败都要转成 400 而不是 500
         raise HTTPException(status_code=400, detail=f"图片解析失败：{error}") from error
 
@@ -747,6 +758,8 @@ def save_classification_override(request: ClassificationOverrideRequest) -> dict
     原子落盘（复用 knowledge/manifests.set_part_family_override，不重新实现）。
     """
 
+    if not request.part_id.strip():
+        raise HTTPException(status_code=400, detail="part_id 不能为空")
     if request.part_family not in KNOWN_PART_FAMILIES:
         raise HTTPException(
             status_code=400, detail=f"未知的零件族代码：{request.part_family!r}，只能是 {KNOWN_PART_FAMILIES} 之一"

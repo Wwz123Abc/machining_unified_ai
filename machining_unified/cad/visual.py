@@ -72,8 +72,8 @@ def _fallback_preview(record: dict[str, Any], size: int) -> Image.Image:
 
 
 # 改变网格化参数（线性偏差、是否应用 TopLoc 变换）时必须递增，
-# 否则会读到旧口径的网格。
-_VISUAL_MESH_CACHE_VERSION = 1
+# 否则会读到旧口径的网格。v2 起强制应用 TopLoc_Location 变换。
+_VISUAL_MESH_CACHE_VERSION = 2
 
 
 def _visual_mesh_cache_key(source: Path) -> str:
@@ -319,8 +319,12 @@ def _vtk_render_mesh(triangles: np.ndarray, size: int, azimuth: float = 35, elev
         actor.GetProperty().SetEdgeColor(0.08, 0.12, 0.18)
 
         renderer.AddActor(actor)
-        renderer.ResetCamera()
+        # 复用 vtkRenderer 时必须先重置相机朝向与 ViewUp，否则每次 Azimuth/Elevation 都会在上次角度上累积翻滚
         camera = renderer.GetActiveCamera()
+        camera.SetPosition(0.0, 0.0, 1.0)
+        camera.SetFocalPoint(0.0, 0.0, 0.0)
+        camera.SetViewUp(0.0, 1.0, 0.0)
+        renderer.ResetCamera()
         camera.Azimuth(azimuth)
         camera.Elevation(elevation)
         renderer.ResetCameraClippingRange()

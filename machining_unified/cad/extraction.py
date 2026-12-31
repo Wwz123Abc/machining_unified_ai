@@ -184,29 +184,24 @@ def _extract_xcaf_assembly_metadata(step_path: Path) -> dict[str, Any]:
     try:
         # 同函数体内所有 OCP 调用共享 _extract_with_ocp 那把锁的理由：见该函数注释。
         with NATIVE_GEOMETRY_LOCK:
+            from OCP.IFSelect import IFSelect_RetDone
             from OCP.STEPCAFControl import STEPCAFControl_Reader
             from OCP.TCollection import TCollection_ExtendedString
             from OCP.TDF import TDF_LabelSequence
             from OCP.TDocStd import TDocStd_Document
-            from OCP.XCAFApp import XCAFApp_Application
             from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-            # B-Rep 提取会丢失层级；XCAF 提供自由形状与装配根数量，
-            # 不会把展平后的几何体错误当成装配树。
-            application = XCAFApp_Application.GetApplication_s()
+            # B-Rep 提取会丢失层级；使用独立 TDocStd_Document（不挂入全局 XCAFApp 单例），
+            # 既完整读取自由形状与装配根，又由 Python/OCP 引用计数自然回收，避免 Close 抛错与文档泄漏。
             document = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
-            application.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), document)
-            try:
-                reader = STEPCAFControl_Reader()
-                if reader.ReadFile(str(step_path)) != IFSelect_RetDone or not reader.Transfer(document):
-                    return {"available": False, "reason": "STEP XCAF transfer failed"}
-                tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
-                roots = TDF_LabelSequence()
-                tool.GetFreeShapes(roots)
-                assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
-                return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
-            finally:
-                application.Close(document)
+            reader = STEPCAFControl_Reader()
+            if reader.ReadFile(str(step_path)) != IFSelect_RetDone or not reader.Transfer(document):
+                return {"available": False, "reason": "STEP XCAF transfer failed"}
+            tool = XCAFDoc_DocumentTool.ShapeTool_s(document.Main())
+            roots = TDF_LabelSequence()
+            tool.GetFreeShapes(roots)
+            assembly_roots = sum(1 for index in range(1, roots.Length() + 1) if XCAFDoc_ShapeTool.IsAssembly_s(roots.Value(index)))
+            return {"available": True, "free_shape_count": roots.Length(), "assembly_root_count": assembly_roots}
     except (ImportError, OSError, ValueError, RuntimeError, Standard_Failure) as error:
         # 产品树读取失败不影响 B-Rep 几何事实，记录原因即可继续。
         logger.debug("STEP 产品树读取失败", extra={"source_file": str(step_path), "reason": str(error)})
